@@ -28,19 +28,37 @@ type EnvRunner interface {
 	RunWithEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (CommandResult, error)
 }
 
+// StdinRunner optionally extends Runner for commands accepting stdin input (e.g. iptables-restore).
+type StdinRunner interface {
+	Runner
+	RunWithStdin(ctx context.Context, stdin string, bin string, args ...string) (CommandResult, error)
+}
+
 // ExecRunner is the production Runner backed by os/exec.CommandContext.
 type ExecRunner struct{}
 
 // Run executes bin with args directly without invoking a shell.
 func (e ExecRunner) Run(ctx context.Context, bin string, args ...string) (CommandResult, error) {
-	return e.RunWithEnv(ctx, nil, bin, args...)
+	return e.execInternal(ctx, nil, "", bin, args...)
 }
 
 // RunWithEnv executes bin with args and extraEnv (KEY=VALUE) without invoking a shell.
-func (ExecRunner) RunWithEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (CommandResult, error) {
+func (e ExecRunner) RunWithEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (CommandResult, error) {
+	return e.execInternal(ctx, extraEnv, "", bin, args...)
+}
+
+// RunWithStdin executes bin with args and supplies stdin directly without invoking a shell.
+func (e ExecRunner) RunWithStdin(ctx context.Context, stdin string, bin string, args ...string) (CommandResult, error) {
+	return e.execInternal(ctx, nil, stdin, bin, args...)
+}
+
+func (ExecRunner) execInternal(ctx context.Context, extraEnv []string, stdin string, bin string, args ...string) (CommandResult, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

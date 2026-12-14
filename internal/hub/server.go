@@ -14,6 +14,8 @@ import (
 	"github.com/meijia115/2027vpshub/internal/auth"
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/db"
+	"github.com/meijia115/2027vpshub/internal/firewall"
+	"github.com/meijia115/2027vpshub/internal/keepalive"
 	"github.com/meijia115/2027vpshub/internal/nodemgr"
 	"github.com/meijia115/2027vpshub/internal/sys"
 	"github.com/meijia115/2027vpshub/internal/webmgr"
@@ -26,12 +28,14 @@ type pendingTOTPEntry struct {
 
 // Server serves the VPS Hub HTTPS control plane and API.
 type Server struct {
-	paths     config.Paths
-	store     *db.Store
-	authMgr   *auth.Manager
-	runner    sys.Runner
-	sse       *SSEBroker
-	buildInfo config.BuildInfo
+	paths        config.Paths
+	store        *db.Store
+	authMgr      *auth.Manager
+	runner       sys.Runner
+	sse          *SSEBroker
+	buildInfo    config.BuildInfo
+	fwRollback   *firewall.RollbackManager
+	keepaliveEng *keepalive.Engine
 
 	pendingTOTPMu sync.Mutex
 	pendingTOTP   map[int64]pendingTOTPEntry
@@ -40,23 +44,46 @@ type Server struct {
 	appJobs        map[string]bool
 	certJobsMu     sync.Mutex
 	certJobs       map[string]bool
+	kaJobsMu       sync.Mutex
+	kaJobs         map[string]bool
 	manifestMu     sync.RWMutex
 	cachedManifest *appstore.DepsManifest
 }
 
 // NewServer constructs a Server instance ready to handle requests or serve over HTTPS.
 func NewServer(paths config.Paths, store *db.Store, buildInfo config.BuildInfo) *Server {
+	runner := sys.ExecRunner{}
+	sse := NewSSEBroker()
 	return &Server{
-		paths:       paths,
-		store:       store,
-		authMgr:     auth.NewManager(store),
-		runner:      sys.ExecRunner{},
-		sse:         NewSSEBroker(),
-		buildInfo:   buildInfo,
-		pendingTOTP: make(map[int64]pendingTOTPEntry),
-		appJobs:     make(map[string]bool),
-		certJobs:    make(map[string]bool),
+		paths:        paths,
+		store:        store,
+		authMgr:      auth.NewManager(store),
+		runner:       runner,
+		sse:          sse,
+		buildInfo:    buildInfo,
+		fwRollback:   firewall.NewRollbackManager(store, runner),
+		keepaliveEng: keepalive.NewEngine(paths, store, sse.Publish),
+		pendingTOTP:  make(map[int64]pendingTOTPEntry),
+		appJobs:      make(map[string]bool),
+		certJobs:     make(map[string]bool),
+		kaJobs:       make(map[string]bool),
 	}
+}
+
+func (s *Server) tryBeginKeepaliveJob(key string) bool {
+	s.kaJobsMu.Lock()
+	defer s.kaJobsMu.Unlock()
+	if s.kaJobs[key] {
+		return false
+	}
+	s.kaJobs[key] = true
+	return true
+}
+
+func (s *Server) endKeepaliveJob(key string) {
+	s.kaJobsMu.Lock()
+	delete(s.kaJobs, key)
+	s.kaJobsMu.Unlock()
 }
 
 func (s *Server) tryBeginCertJob(key string) bool {
@@ -153,6 +180,8 @@ func (s *Server) Run(ctx context.Context) error {
 
 	webmgr.StartCertScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish)
 	nodemgr.StartDaeProbeScheduler(ctx, s.store)
+	firewall.StartTrafficMonitor(ctx, s.store, s.runner, s.keepaliveEng)
+	s.keepaliveEng.StartScheduler(ctx)
 
 	errCh := make(chan error, 1)
 	go func() {

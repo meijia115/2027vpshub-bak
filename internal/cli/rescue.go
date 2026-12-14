@@ -11,6 +11,7 @@ import (
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/crypto"
 	"github.com/meijia115/2027vpshub/internal/db"
+	"github.com/meijia115/2027vpshub/internal/firewall"
 	"github.com/meijia115/2027vpshub/internal/sys"
 )
 
@@ -191,13 +192,24 @@ func RunReset2FA(paths config.Paths) error {
 func RunFirewallReset(ctx context.Context, paths config.Paths) error {
 	sshPort := sys.DetectSSHPort()
 	panelPort := ""
+	runner := sys.ExecRunner{}
 	if store, err := openExistingStore(paths); err == nil {
 		panelPort, _ = store.GetSettingOrDefault(config.SettingPanelPort, "")
-		_ = store.AddAuditLog("cli", "firewall_reset", "iptables", "emergency firewall reset", "127.0.0.1", "ok")
+		_, _ = store.DB().Exec(`DELETE FROM firewall_rules WHERE is_system = 0`)
+		_ = firewall.SeedSystemRules(store)
+		if applyErr := firewall.ApplyChains(ctx, store, runner); applyErr == nil {
+			_ = store.AddAuditLog("cli", "firewall_reset", "iptables", "emergency firewall reset", "127.0.0.1", "ok")
+			_ = store.Close()
+			fmt.Printf("防火墙紧急重置完成：已清空自定义阻塞规则并放行 SSH(%d)", sshPort)
+			if panelPort != "" {
+				fmt.Printf(" 与面板端口(%s)", panelPort)
+			}
+			fmt.Println("。")
+			return nil
+		}
 		_ = store.Close()
 	}
 
-	runner := sys.ExecRunner{}
 	bins := []string{"iptables"}
 	if sys.CommandExists("ip6tables") {
 		bins = append(bins, "ip6tables")

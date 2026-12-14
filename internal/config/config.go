@@ -31,6 +31,7 @@ type Paths struct {
 	Aria2ConfigPath    string
 	OpenListDataDir    string
 	SwapFilePath       string
+	KeepaliveShotsDir  string
 }
 
 // DefaultPaths returns the production filesystem layout.
@@ -57,6 +58,7 @@ func DefaultPaths() Paths {
 		Aria2ConfigPath:    "/etc/aria2/aria2.conf",
 		OpenListDataDir:    "/opt/openlist/data",
 		SwapFilePath:       "/swapfile",
+		KeepaliveShotsDir:  "/var/lib/vps-hub/keepalive-shots",
 	}
 }
 
@@ -92,4 +94,10 @@ const (
 	SettingACMEGTSEABKid  = "acme_gts_eab_kid"
 	SettingACMEGTSEABHMAC = "acme_gts_eab_hmac_enc"
 	SettingACMEGTSRegDone = "acme_gts_registered"
+
+	SettingTrafficEnabled      = "traffic_enabled"
+	SettingTrafficIface        = "traffic_iface"
+	SettingTrafficLimitGB      = "traffic_limit_gb"
+	SettingTrafficResetDay     = "traffic_reset_day"
+	SettingTrafficAutoShutdown = "traffic_auto_shutdown"
 )

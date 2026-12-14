@@ -107,6 +107,23 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("GET /api/nodes/dae/preview", s.handleDaePreview)
 	protected.HandleFunc("POST /api/nodes/qr", s.handleNodeQR)
 
+	// Phase 5: Firewall + 30s Dead-Man's Rollback + Monthly Traffic Breaker + Keepalive
+	protected.HandleFunc("GET /api/firewall/rules", s.handleFirewallList)
+	protected.HandleFunc("POST /api/firewall/rules", s.handleFirewallCreate)
+	protected.HandleFunc("POST /api/firewall/rules/{id}/toggle", s.handleFirewallToggle)
+	protected.HandleFunc("DELETE /api/firewall/rules/{id}", s.handleFirewallDelete)
+	protected.HandleFunc("POST /api/firewall/confirm", s.handleFirewallConfirm)
+	protected.HandleFunc("GET /api/firewall/traffic", s.handleTrafficGet)
+	protected.HandleFunc("PUT /api/firewall/traffic", s.handleTrafficSave)
+	protected.HandleFunc("POST /api/firewall/traffic/recover", s.handleTrafficRecover)
+	protected.HandleFunc("GET /api/keepalive/status", s.handleKeepaliveStatus)
+	protected.HandleFunc("POST /api/keepalive/sites", s.handleKeepaliveSaveSite)
+	protected.HandleFunc("PUT /api/keepalive/sites/{id}", s.handleKeepaliveSaveSite)
+	protected.HandleFunc("DELETE /api/keepalive/sites/{id}", s.handleKeepaliveDeleteSite)
+	protected.HandleFunc("POST /api/keepalive/sites/{id}/test", s.handleKeepaliveTestSite)
+	protected.HandleFunc("GET /api/keepalive/logs", s.handleKeepaliveLogs)
+	protected.HandleFunc("GET /api/keepalive/logs/{id}/screenshot", s.handleKeepaliveScreenshot)
+
 	mux.Handle("/api/", auth.RequireAuth(s.authMgr, auth.RequireCSRF(protected)))
 
 	return auth.SecurityHeaders(
