@@ -464,12 +464,43 @@ func TestGitHubBackupRetentionBackupsMDAndEmail(t *testing.T) {
 	if len(mails) != 2 {
 		t.Fatalf("expected 2 SMTP emails (1 success + 1 failure), got %d", len(mails))
 	}
-	if !strings.Contains(mails[0], rec.SHA256) {
-		t.Fatalf("success email missing archive SHA-256")
+	mail0Body := decodeMIMEMailBody(t, mails[0])
+	if !strings.Contains(mail0Body, rec.SHA256) {
+		t.Fatalf("success email missing archive SHA-256 %s", rec.SHA256)
 	}
-	if !strings.Contains(mails[1], "github_upload") || strings.Contains(mails[1], patSecret) {
+	if !strings.Contains(mail0Body, rec.Tag) {
+		t.Fatalf("success email missing release tag %s", rec.Tag)
+	}
+	mail1Body := decodeMIMEMailBody(t, mails[1])
+	if !strings.Contains(mail1Body, "github_upload") || strings.Contains(mail1Body, patSecret) || strings.Contains(mails[1], patSecret) {
 		t.Fatalf("failure email missing stage or leaked PAT")
 	}
+}
+
+func decodeMIMEMailBody(t *testing.T, raw string) string {
+	t.Helper()
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	if len(parts) != 2 {
+		parts = strings.SplitN(raw, "\n\n", 2)
+	}
+	if len(parts) != 2 {
+		return raw
+	}
+	headers, body := parts[0], parts[1]
+	if strings.Contains(strings.ToLower(headers), "content-transfer-encoding: base64") {
+		clean := strings.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, body)
+		decoded, err := base64.StdEncoding.DecodeString(clean)
+		if err != nil {
+			t.Fatalf("decode MIME base64 body failed: %v", err)
+		}
+		return string(decoded)
+	}
+	return body
 }
 
 func TestMatchesCronAndSanitizeSecrets(t *testing.T) {
