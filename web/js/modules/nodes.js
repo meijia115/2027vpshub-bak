@@ -35,8 +35,10 @@
     if (pillId) {
       var pill = document.getElementById(pillId);
       if (pill) {
-        pill.className = "pill " + (localDirty ? "pill-amber" : "pill-gray");
-        pill.textContent = localDirty ? "有未保存修改" : "已同步";
+        var defCls = pill.getAttribute("data-default-cls") || "pill-gray";
+        var defTxt = pill.getAttribute("data-default-text") || "已同步";
+        pill.className = "pill " + (localDirty ? "pill-amber" : defCls);
+        pill.textContent = localDirty ? "有未保存修改" : defTxt;
       }
     }
   }
@@ -250,7 +252,7 @@
         '      <div class="form-group">' +
         '        <label>X25519 私钥 (PrivateKey) <span id="xr-priv-saved-pill" class="pill pill-green hidden">已保存</span> ' + ui.tip("Reality X25519 私钥", "服务端解密握手的私钥，绝不可泄露。") + '</label>' +
         '        <div class="gh-input-group">' +
-        '          <input id="xr-priv" class="mono" type="password" placeholder="自动生成或点击右侧生成">' +
+        '          <input id="xr-priv" class="mono secret-masked" type="text" data-ui-masked="1" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false" placeholder="自动生成或点击右侧生成">' +
         '          <button type="button" class="gh-ig-btn" data-ui-eye="xr-priv">显示</button>' +
         '          <button id="xr-gen-keys" type="button" class="gh-ig-btn">生成 X25519</button>' +
         '          <button type="button" class="gh-ig-btn" data-ui-copy="xr-priv">复制</button>' +
@@ -296,7 +298,7 @@
         '        <div class="form-grid">' +
         '          <div class="form-group">' +
         '            <label>后量子 MLDSA65 Seed <span id="xr-mldsa-saved-pill" class="pill pill-green hidden">已保存</span> ' + ui.tip("MLDSA65 抗量子签名私钥", "Xray 2026 后量子签名私钥种子，仅需最前沿抗量子场景时开启。") + '</label>' +
-        '            <div class="gh-input-group"><input id="xr-mldsa-seed" class="mono" type="password" placeholder="可选"><button type="button" class="gh-ig-btn" data-ui-eye="xr-mldsa-seed">显示</button><button id="xr-gen-mldsa" type="button" class="gh-ig-btn">生成 MLDSA65</button><button type="button" class="gh-ig-btn" data-ui-copy="xr-mldsa-seed">复制</button></div>' +
+        '            <div class="gh-input-group"><input id="xr-mldsa-seed" class="mono secret-masked" type="text" data-ui-masked="1" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false" placeholder="可选"><button type="button" class="gh-ig-btn" data-ui-eye="xr-mldsa-seed">显示</button><button id="xr-gen-mldsa" type="button" class="gh-ig-btn">生成 MLDSA65</button><button type="button" class="gh-ig-btn" data-ui-copy="xr-mldsa-seed">复制</button></div>' +
         '          </div>' +
         '          <div class="form-group">' +
         '            <label>MLDSA65 Verify (pqv)</label>' +
@@ -304,7 +306,7 @@
         '          </div>' +
         '          <div class="form-group">' +
         '            <label>VLESS Decryption (服务端) <span id="xr-vless-saved-pill" class="pill pill-green hidden">已保存</span> ' + ui.tip("VLESS 内层加密", "通过 xray vlessenc 生成，为载荷增加抗量子双重加密。") + '</label>' +
-        '            <div class="gh-input-group"><input id="xr-decryption" class="mono" type="password" placeholder="none 或点击一键生成"><button type="button" class="gh-ig-btn" data-ui-eye="xr-decryption">显示</button><button id="xr-gen-vlessenc" type="button" class="gh-ig-btn">一键生成配对</button><button type="button" class="gh-ig-btn" data-ui-copy="xr-decryption">复制</button></div>' +
+        '            <div class="gh-input-group"><input id="xr-decryption" class="mono secret-masked" type="text" data-ui-masked="1" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false" placeholder="none 或点击一键生成"><button type="button" class="gh-ig-btn" data-ui-eye="xr-decryption">显示</button><button id="xr-gen-vlessenc" type="button" class="gh-ig-btn">一键生成配对</button><button type="button" class="gh-ig-btn" data-ui-copy="xr-decryption">复制</button></div>' +
         '          </div>' +
         '          <div class="form-group">' +
         '            <label>VLESS Encryption (客户端分享)</label>' +
@@ -916,7 +918,7 @@
           return '<tr>' +
             '<td><input class="hu-name nodes-table-input nodes-input-email" value="' + api.esc(u.username || "") + '"></td>' +
             '<td><div class="gh-input-group nodes-hy-pwd-group">' +
-            '  <input id="' + pid + '" class="hu-pwd mono" type="' + (u.password ? "text" : "password") + '" placeholder="' + (u.has_password ? "已加密保存（留空保留）" : "输入或生成密码") + '" value="' + api.esc(u.password || "") + '">' +
+            '  <input id="' + pid + '" class="hu-pwd mono' + (u.password ? "" : " secret-masked") + '" type="text" data-ui-masked="1" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false" placeholder="' + (u.has_password ? "已加密保存（留空保留）" : "输入或生成密码") + '" value="' + api.esc(u.password || "") + '">' +
             '  <button type="button" class="gh-ig-btn" data-ui-eye="' + pid + '">' + (u.password ? "隐藏" : "显示") + '</button>' +
             '  <button type="button" class="gh-ig-btn hu-regen" data-i="' + i + '">生成</button>' +
             '  <button type="button" class="gh-ig-btn" data-ui-copy="' + pid + '">复制</button>' +
@@ -933,6 +935,7 @@
             if (inp) {
               inp.value = ui.genSecret("urlsafe");
               inp.type = "text";
+              inp.classList.remove("secret-masked");
               var eye = inp.parentNode ? inp.parentNode.querySelector("[data-ui-eye]") : null;
               if (eye) eye.textContent = "隐藏";
               setDirtyState(true, "hy-dirty-pill");
@@ -1212,6 +1215,14 @@
       var ifaces = res.interfaces || [];
       var nodes = cfg.nodes || [];
       var cidrs = cidrsRes.cidrs || [];
+      var svcStatus = res.service_status || {};
+      var activeState = String(svcStatus.active_state || "").toLowerCase();
+      var isDaeRunning = activeState === "active";
+      var needStartHint = !!cfg.enabled && !isDaeRunning;
+      var daePillCls = needStartHint ? "pill-amber" : "pill-gray";
+      var daePillText = needStartHint
+        ? "配置已启用但服务未运行，请点右侧「校验 (0600) 并重载」启动"
+        : "已同步";
 
       var curWan = cfg.wan_interface || "auto";
       var wanOpts = '<option value="auto">auto (自动探测 · 推荐)</option>';
@@ -1232,6 +1243,7 @@
         '  <div class="card-header" style="flex-wrap:wrap;">' +
         '    <div><h2 class="card-title">dae 透明分流 · GCP e2-micro 防 CDN 扣费</h2><div class="card-sub">纯 Go 原生编译 /usr/local/share/dae/geoip.dat · 自动合成防失联 must_direct（TCP: ' + api.esc(cfg.auto_must_direct_tcp_ports) + ' | UDP: ' + api.esc(cfg.auto_must_direct_udp_ports) + '）</div></div>' +
         '    <div class="btn-row">' +
+        '      <span id="dae-svc-status-pill" class="pill ' + (isDaeRunning ? "pill-green" : "pill-gray") + '">宿主机服务：' + (isDaeRunning ? "运行中" : "未运行") + '</span>' +
         '      <button id="dae-gcp-preset" class="btn btn-ghost btn-sm" type="button">GCP 防 CDN 一键预设</button>' +
         '    </div>' +
         '  </div>' +
@@ -1258,7 +1270,7 @@
         '      <div class="advanced-fold-body">' +
         '        <div class="form-grid">' +
         '          <div class="form-group"><label>Group 选路策略</label><select id="dae-policy"><option value="min_moving_avg">min_moving_avg (移动平均最低延迟 · 推荐)</option><option value="min">min (最低延迟)</option><option value="random">random (随机)</option></select></div>' +
-        '          <div class="form-group"><label>DNS 上游 (dns_upstream)</label><input id="dae-dns" type="text" value="' + api.esc(cfg.dns_upstream || "tcp+udp://dns.google:53") + '"></div>' +
+        '          <div class="form-group"><label>DNS 上游 (dns_upstream)</label><input id="dae-dns" type="text" value="' + api.esc(cfg.dns_upstream || "tcp+udp://8.8.8.8:53") + '"></div>' +
         '        </div>' +
         '        <div class="btn-row" style="gap:14px;margin-bottom:12px;">' +
         '          <label class="checkbox-row"><input id="dae-tpp" type="checkbox" ' + (cfg.tproxy_port_protect !== false ? "checked" : "") + '> tproxy_port_protect</label>' +
@@ -1306,8 +1318,8 @@
 
         '<div class="sticky-save-bar">' +
         '  <div class="btn-row">' +
-        '    <span id="dae-dirty-pill" class="pill pill-gray">已同步</span>' +
-        '    <span class="form-hint" style="margin:0;">保存时自动合成防失联规则并以 0600 权限校验写入 config.dae</span>' +
+        '    <span id="dae-dirty-pill" class="pill ' + daePillCls + '" data-default-cls="' + daePillCls + '" data-default-text="' + api.esc(daePillText) + '">' + api.esc(daePillText) + '</span>' +
+        (needStartHint ? '' : '    <span class="form-hint" style="margin:0;">保存时自动合成防失联规则并以 0600 权限校验写入 config.dae</span>') +
         '  </div>' +
         '  <div class="btn-row">' +
         '    <button id="dae-btn-preview" class="btn btn-ghost btn-sm" type="button">预览 config.dae</button>' +

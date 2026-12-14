@@ -1006,13 +1006,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_RESOURCE
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_RESOURCE
 OOMScoreAdjust=-500
-LimitNPROC=512
+LimitNPROC=4096
 LimitNOFILE=1048576
 ExecStart=/usr/local/bin/dae run --disable-timestamp -c %s
-ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/usr/local/bin/dae reload $MAINPID
 Restart=on-abnormal
 RestartSec=3s
 

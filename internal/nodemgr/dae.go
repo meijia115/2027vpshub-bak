@@ -128,7 +128,7 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 		req.WanInterface = "auto"
 	}
 	if req.DNSUpstream == "" {
-		req.DNSUpstream = "tcp+udp://dns.google:53"
+		req.DNSUpstream = "tcp+udp://8.8.8.8:53"
 	}
 	if req.GroupPolicy != "min" && req.GroupPolicy != "min_moving_avg" && req.GroupPolicy != "random" {
 		req.GroupPolicy = "min_moving_avg"
@@ -184,6 +184,8 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 	if err != nil {
 		return DaeConfigView{}, err
 	}
+
+	healDaeServiceUnit(ctx, paths.SystemdDir, sd)
 
 	if err := sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
 		TargetPath: paths.DaeConfigPath,
@@ -296,13 +298,13 @@ func ApplyGCPPreset(store *db.Store, geoipPath string) error {
 			id, wan_interface, tproxy_port_protect, auto_config_kernel_param,
 			allow_insecure, dns_upstream, group_policy, check_interval, check_tolerance,
 			probe_alert_enabled, updated_at
-		) VALUES (1, 'auto', 1, 1, 0, 'tcp+udp://dns.google:53', 'min_moving_avg', '30s', '50ms', 1, CURRENT_TIMESTAMP)
+		) VALUES (1, 'auto', 1, 1, 0, 'tcp+udp://8.8.8.8:53', 'min_moving_avg', '30s', '50ms', 1, CURRENT_TIMESTAMP)
 		ON CONFLICT(id) DO UPDATE SET
 			wan_interface = 'auto',
 			tproxy_port_protect = 1,
 			auto_config_kernel_param = 1,
 			allow_insecure = 0,
-			dns_upstream = 'tcp+udp://dns.google:53',
+			dns_upstream = 'tcp+udp://8.8.8.8:53',
 			group_policy = 'min_moving_avg',
 			updated_at = CURRENT_TIMESTAMP
 	`)
@@ -636,6 +638,34 @@ func escapeSingleQuote(s string) string {
 	return strings.ReplaceAll(s, "'", "\\'")
 }
 
+func healDaeServiceUnit(ctx context.Context, systemdDir string, sd *sys.SystemdManager) {
+	dir := strings.TrimSpace(systemdDir)
+	if dir == "" {
+		dir = "/etc/systemd/system"
+	}
+	unitPath := filepath.Join(dir, "dae.service")
+	raw, err := os.ReadFile(unitPath)
+	if err != nil {
+		return
+	}
+	content := string(raw)
+	if !strings.Contains(content, "CapabilityBoundingSet=") {
+		return
+	}
+	lines := strings.Split(content, "\n")
+	filtered := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "CapabilityBoundingSet=") || strings.HasPrefix(trimmed, "AmbientCapabilities=") {
+			continue
+		}
+		filtered = append(filtered, line)
+	}
+	if err := os.WriteFile(unitPath, []byte(strings.Join(filtered, "\n")), 0644); err == nil && sd != nil {
+		_ = sd.DaemonReload(ctx)
+	}
+}
+
 func defaultDaeConfigView() DaeConfigView {
 	return DaeConfigView{
 		Enabled:               false,
@@ -643,7 +673,7 @@ func defaultDaeConfigView() DaeConfigView {
 		TProxyPortProtect:     true,
 		AutoConfigKernelParam: true,
 		AllowInsecure:         false,
-		DNSUpstream:           "tcp+udp://dns.google:53",
+		DNSUpstream:           "tcp+udp://8.8.8.8:53",
 		GroupPolicy:           "min_moving_avg",
 		CheckInterval:         "30s",
 		CheckTolerance:        "50ms",

@@ -426,11 +426,17 @@ func ensureSiteWebroot(rootPath, domain, siteType string) error {
 	if !fileExists(indexHTML) && !fileExists(indexPHP) {
 		if siteType == "php" {
 			body := fmt.Sprintf("<?php\nheader('Content-Type: text/html; charset=utf-8');\necho '<h1>%s</h1><p>PHP ' . PHP_VERSION . ' Ready (Managed by VPS Hub)</p>';\n", domain)
-			return os.WriteFile(indexPHP, []byte(body), 0644)
+			if err := os.WriteFile(indexPHP, []byte(body), 0644); err != nil {
+				return err
+			}
+		} else {
+			body := fmt.Sprintf("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>%s</title></head><body><h1>%s</h1><p>Served by VPS Hub + Caddy.</p></body></html>\n", domain, domain)
+			if err := os.WriteFile(indexHTML, []byte(body), 0644); err != nil {
+				return err
+			}
 		}
-		body := fmt.Sprintf("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>%s</title></head><body><h1>%s</h1><p>Served by VPS Hub + Caddy.</p></body></html>\n", domain, domain)
-		return os.WriteFile(indexHTML, []byte(body), 0644)
 	}
+	_, _, _ = FixSiteDirOwnership(rootPath)
 	return nil
 }
 

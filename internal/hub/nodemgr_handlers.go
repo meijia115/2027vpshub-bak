@@ -307,16 +307,18 @@ func (s *Server) handleHysteriaLinks(w http.ResponseWriter, r *http.Request) {
 
 // --- dae transparent proxy & geoip.dat handlers ---
 
-func (s *Server) handleDaeGet(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleDaeGet(w http.ResponseWriter, r *http.Request) {
 	cfg, err := nodemgr.GetDaeConfig(s.store)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	svcStatus := sys.NewSystemdManager(s.runner).Status(r.Context(), "dae")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":        cfg,
-		"interfaces":    sys.ListNetworkInterfaces(),
-		"dae_installed": isBinaryInstalled("/usr/local/bin/dae", "dae"),
+		"config":         cfg,
+		"interfaces":     sys.ListNetworkInterfaces(),
+		"dae_installed":  isBinaryInstalled("/usr/local/bin/dae", "dae"),
+		"service_status": svcStatus,
 	})
 }
 

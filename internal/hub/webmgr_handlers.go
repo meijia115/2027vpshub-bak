@@ -213,6 +213,32 @@ func (s *Server) handleSitesDeleteFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleSitesFixPermissions(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效站点 ID")
+		return
+	}
+	rootPath, owner, count, err := webmgr.FixSitePermissions(s.store, id)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sess, _ := auth.SessionFromContext(r.Context())
+	actor := "admin"
+	if sess != nil {
+		actor = sess.Username
+	}
+	_ = s.store.AddAuditLog(actor, "site_fix_permissions", strconv.FormatInt(id, 10),
+		fmt.Sprintf("owner=%s count=%d", owner, count), auth.ExtractClientIP(r), "ok")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"root_path": rootPath,
+		"owner":     owner,
+		"count":     count,
+	})
+}
+
 func (s *Server) handleSitesMigratePanel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Domain        string `json:"domain"`

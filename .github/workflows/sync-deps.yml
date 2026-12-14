@@ -266,8 +266,8 @@ jobs:
           sync_php83_static() {
             local slug="php83"
             local repo="meijia115/2027vpshub"
-            local api_amd64="https://staticphp.sh/fetch.php?combination=bulk&version=8.3&os=linux&arch=x86_64&sapi=fpm&format=json"
-            local api_arm64="https://staticphp.sh/fetch.php?combination=bulk&version=8.3&os=linux&arch=aarch64&sapi=fpm&format=json"
+            local api_amd64="https://staticphp.sh/fetch.php?combination=common&version=8.3&os=linux&arch=x86_64&sapi=fpm&format=json"
+            local api_arm64="https://staticphp.sh/fetch.php?combination=common&version=8.3&os=linux&arch=aarch64&sapi=fpm&format=json"
 
             local json_amd64 json_arm64
             json_amd64=$(curl -fsSL "$api_amd64")
@@ -295,7 +295,7 @@ jobs:
             fi
 
             local php_ver="$ver_amd64"
-            echo "=== Syncing $slug ($repo @ $php_ver, staticphp.sh FPM bulk) ==="
+            echo "=== Syncing $slug ($repo @ $php_ver, staticphp.sh FPM common (pdo_sqlite)) ==="
 
             curl -fsSL "$url_amd64" -o "snapshots/${file_amd64}"
             local amd64_size amd64_sha

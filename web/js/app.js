@@ -261,10 +261,18 @@
     }
   };
 
+  function setAuthInputsDisabled(disabled) {
+    ["login-username", "login-password", "totp-code", "login-totp"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.disabled = Boolean(disabled);
+    });
+  }
+
   function showAuthView() {
     setDirty(false);
     closeMobileSidebar();
     logDrawer.close();
+    setAuthInputsDisabled(false);
     var appView = document.getElementById("app-view");
     var authView = document.getElementById("auth-view");
     var loginForm = document.getElementById("login-form");
@@ -285,6 +293,7 @@
     var authView = document.getElementById("auth-view");
     var appView = document.getElementById("app-view");
     var userPill = document.getElementById("current-user-pill");
+    setAuthInputsDisabled(true);
     if (authView) authView.classList.add("hidden");
     if (appView) appView.classList.remove("hidden");
     if (userPill) userPill.textContent = api.state.username || "admin";

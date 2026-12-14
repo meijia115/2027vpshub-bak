@@ -95,11 +95,18 @@
     var profile = opts.genProfile || "";
     var genLabel = opts.genLabel || "生成强密码";
     var copyable = opts.copyable !== false;
-    var cls = opts.mono === false ? "" : "mono";
-    var inpType = opts.defaultVisible ? "text" : "password";
-
+    var baseCls = opts.mono === false ? "" : "mono";
+    var isNativePwd = !!opts.nativePassword;
     var html = '<div class="gh-input-group">';
-    html += '<input id="' + api.esc(id) + '" class="' + cls + '" type="' + inpType + '" value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="new-password">';
+
+    if (isNativePwd) {
+      var nativeType = opts.defaultVisible ? "text" : "password";
+      var ac = opts.autocomplete || "new-password";
+      html += '<input id="' + api.esc(id) + '" class="' + baseCls + '" type="' + nativeType + '" data-ui-native-pwd="1" value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="' + api.esc(ac) + '">';
+    } else {
+      var maskedCls = opts.defaultVisible ? baseCls : (baseCls ? (baseCls + " secret-masked") : "secret-masked");
+      html += '<input id="' + api.esc(id) + '" class="' + maskedCls + '" type="text" data-ui-masked="1" value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false">';
+    }
     html += '<button type="button" class="gh-ig-btn" data-ui-eye="' + api.esc(id) + '" title="显示/隐藏">' + (opts.defaultVisible ? "隐藏" : "显示") + '</button>';
     if (profile) {
       html += '<button type="button" class="gh-ig-btn" data-ui-gen="' + api.esc(id) + '" data-ui-profile="' + api.esc(profile) + '" title="按官方建议规则生成">' + api.esc(genLabel) + '</button>';
@@ -237,9 +244,15 @@
       if (eyeBtn) {
         var inp = document.getElementById(eyeBtn.getAttribute("data-ui-eye"));
         if (inp) {
-          var toText = inp.type === "password";
-          inp.type = toText ? "text" : "password";
-          eyeBtn.textContent = toText ? "隐藏" : "显示";
+          if (inp.getAttribute("data-ui-native-pwd") === "1" || (inp.type === "password" && inp.getAttribute("data-ui-masked") !== "1")) {
+            var toText = inp.type === "password";
+            inp.type = toText ? "text" : "password";
+            eyeBtn.textContent = toText ? "隐藏" : "显示";
+          } else {
+            var toVisible = inp.classList.contains("secret-masked");
+            inp.classList.toggle("secret-masked", !toVisible);
+            eyeBtn.textContent = toVisible ? "隐藏" : "显示";
+          }
         }
         return;
       }
@@ -251,6 +264,7 @@
           var prof = genBtn.getAttribute("data-ui-profile") || "urlsafe";
           gInp.value = genSecret(prof);
           gInp.type = "text";
+          gInp.classList.remove("secret-masked");
           var siblingEye = gInp.parentNode ? gInp.parentNode.querySelector("[data-ui-eye]") : null;
           if (siblingEye) siblingEye.textContent = "隐藏";
           gInp.dispatchEvent(new Event("input", { bubbles: true }));

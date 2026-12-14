@@ -760,6 +760,7 @@
       '<div class="btn-row" style="margin-top:12px;margin-bottom:16px;">' +
       '  <button id="sf-upload-btn" class="btn btn-primary btn-sm" type="button">上传并部署到站点目录</button>' +
       '  <button id="sf-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新文件列表</button>' +
+      '  <button id="sf-fix-perm-btn" class="btn btn-ghost btn-sm" type="button">一键修复权限</button>' +
       '</div>' +
       '<div class="gh-box">' +
       '  <div class="gh-box-header">' +
@@ -856,6 +857,19 @@
       loadDir(parts.join("/"));
     });
     document.getElementById("sf-refresh-btn").addEventListener("click", function () { loadDir(currentSubdir); });
+
+    document.getElementById("sf-fix-perm-btn").addEventListener("click", async function () {
+      var btn = document.getElementById("sf-fix-perm-btn");
+      ui.setButtonLoading(btn, true, "修复中...");
+      try {
+        var r = await api.post("/api/sites/" + site.id + "/fix-permissions", {});
+        api.toast("已修正属主为 " + (r.owner || "www-data:www-data") + "，共处理 " + (r.count || 0) + " 个项目", "success");
+      } catch (err) {
+        api.toast("修复权限失败: " + err.message, "error");
+      } finally {
+        if (document.body.contains(btn)) ui.setButtonLoading(btn, false);
+      }
+    });
 
     document.getElementById("sf-upload-btn").addEventListener("click", async function () {
       if (!selectedFiles.length) {

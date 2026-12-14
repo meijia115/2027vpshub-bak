@@ -54,8 +54,8 @@
       '    <div class="card-header"><div><h3 class="card-title">修改管理员密码</h3><div class="card-sub">使用 Argon2id 哈希存储，修改后自动踢出其他会话</div></div></div>' +
       '    <div class="card-body">' +
       '      <form id="pwd-form">' +
-      '        <div class="form-group"><label>当前密码</label>' + ui.secretField({ id: "pwd-current", copyable: false, placeholder: "输入当前管理员密码" }) + '</div>' +
-      '        <div class="form-group"><label>新密码（至少 10 位）</label>' + ui.secretField({ id: "pwd-new", genProfile: "admin", genLabel: "生成强密码", copyable: true, placeholder: "至少 10 位安全密码", hint: "建议包含大小写字母、数字与符号；生成后请先点击「复制」保存到密码管理器。" }) + '</div>' +
+      '        <div class="form-group"><label>当前密码</label>' + ui.secretField({ id: "pwd-current", nativePassword: true, autocomplete: "current-password", copyable: false, placeholder: "输入当前管理员密码" }) + '</div>' +
+      '        <div class="form-group"><label>新密码（至少 10 位）</label>' + ui.secretField({ id: "pwd-new", nativePassword: true, autocomplete: "new-password", genProfile: "admin", genLabel: "生成强密码", copyable: true, placeholder: "至少 10 位安全密码", hint: "建议包含大小写字母、数字与符号；生成后请先点击「复制」保存到密码管理器。" }) + '</div>' +
       '        <button id="pwd-submit" class="btn btn-primary" type="submit">更新密码</button>' +
       '      </form>' +
       '    </div>' +

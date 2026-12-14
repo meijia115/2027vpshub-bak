@@ -78,6 +78,7 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("POST /api/sites/{id}/upload", s.handleSitesUpload)
 	protected.HandleFunc("GET /api/sites/{id}/files", s.handleSitesListFiles)
 	protected.HandleFunc("DELETE /api/sites/{id}/files", s.handleSitesDeleteFile)
+	protected.HandleFunc("POST /api/sites/{id}/fix-permissions", s.handleSitesFixPermissions)
 	protected.HandleFunc("POST /api/sites/migrate-panel", s.handleSitesMigratePanel)
 	protected.HandleFunc("GET /api/sites/caddyfile", s.handleCaddyfilePreview)
 	protected.HandleFunc("GET /api/certs", s.handleCertsList)

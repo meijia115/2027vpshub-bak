@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -223,7 +226,101 @@ func HandleSiteUpload(store *db.Store, siteID int64, files []*multipart.FileHead
 			return nil, fmt.Errorf("部署新站点文件失败: %w", err)
 		}
 	}
+	_, _, _ = FixSiteDirOwnership(root)
 	return res, nil
+}
+
+func lookupSiteWebOwner() (owner string, uid int, gid int, hasIDs bool) {
+	if u, errU := user.Lookup("www-data"); errU == nil {
+		if g, errG := user.LookupGroup("www-data"); errG == nil {
+			uidVal, err1 := strconv.Atoi(u.Uid)
+			gidVal, err2 := strconv.Atoi(g.Gid)
+			if err1 == nil && err2 == nil {
+				return "www-data:www-data", uidVal, gidVal, true
+			}
+		}
+	}
+
+	u, errU := user.Lookup("nobody")
+	if g, errG := user.LookupGroup("nogroup"); errG == nil {
+		if errU == nil {
+			uidVal, err1 := strconv.Atoi(u.Uid)
+			gidVal, err2 := strconv.Atoi(g.Gid)
+			if err1 == nil && err2 == nil {
+				return "nobody:nogroup", uidVal, gidVal, true
+			}
+		}
+		return "nobody:nogroup", 0, 0, false
+	}
+	if g, errG := user.LookupGroup("nobody"); errG == nil {
+		if errU == nil {
+			uidVal, err1 := strconv.Atoi(u.Uid)
+			gidVal, err2 := strconv.Atoi(g.Gid)
+			if err1 == nil && err2 == nil {
+				return "nobody:nobody", uidVal, gidVal, true
+			}
+		}
+	}
+	return "nobody:nobody", 0, 0, false
+}
+
+// FixSiteDirOwnership sets directory mode 0755, regular file mode 0644, and chowns entries
+// to the PHP-FPM runtime user (www-data:www-data or fallback nobody) when running as root.
+func FixSiteDirOwnership(rootPath string) (owner string, count int, err error) {
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootPath))
+	if cleanRoot == "" || cleanRoot == "." || cleanRoot == "/" {
+		return "", 0, errors.New("站点目录路径无效")
+	}
+	owner, uid, gid, hasIDs := lookupSiteWebOwner()
+	isRoot := os.Geteuid() == 0
+
+	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		// Skip symlinks to avoid touching files outside the site root.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			if err := os.Chmod(p, 0755); err != nil {
+				return err
+			}
+			if isRoot && hasIDs {
+				if err := os.Chown(p, uid, gid); err != nil {
+					return err
+				}
+			}
+			count++
+			return nil
+		}
+		if d.Type().IsRegular() {
+			if err := os.Chmod(p, 0644); err != nil {
+				return err
+			}
+			if isRoot && hasIDs {
+				if err := os.Chown(p, uid, gid); err != nil {
+					return err
+				}
+			}
+			count++
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return owner, count, fmt.Errorf("修复站点目录权限失败: %w", walkErr)
+	}
+	return owner, count, nil
+}
+
+// FixSitePermissions resolves the site's root directory and repairs its permissions/ownership.
+func FixSitePermissions(store *db.Store, siteID int64) (rootPath, owner string, count int, err error) {
+	_, root, err := resolveSiteRoot(store, siteID)
+	if err != nil {
+		return "", "", 0, err
+	}
+	owner, count, err = FixSiteDirOwnership(root)
+	return root, owner, count, err
 }
 
 func moveOrCopyDirContents(srcDir, dstDir string) error {
