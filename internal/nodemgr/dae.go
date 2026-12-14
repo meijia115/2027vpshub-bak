@@ -324,7 +324,7 @@ func RenderDaeConfig(store *db.Store) (string, error) {
 	var b strings.Builder
 	b.WriteString("# Managed by VPS Hub - dae Transparent Proxy (GCP Anti-CDN Optimized)\n\n")
 	b.WriteString("global {\n")
-	b.WriteString("\t# No nonexistent lan_interface (e.g. docker0); wan_interface only\n")
+	b.WriteString("\t# WAN-only egress transparent proxy\n")
 	b.WriteString(fmt.Sprintf("\twan_interface: %s\n", cfg.WanInterface))
 	b.WriteString("\tlog_level: info\n")
 	b.WriteString("\ttproxy_port: 12345\n")
