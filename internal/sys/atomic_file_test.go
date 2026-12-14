@@ -182,8 +182,15 @@ func TestAtomicWriteAndApply_PreservesFileExtensions(t *testing.T) {
 			if !strings.HasPrefix(base, expectedPrefix) {
 				t.Fatalf("expected temp filename prefix %q, got %q", expectedPrefix, base)
 			}
-			if filepath.Ext(seenTmp) != tc.ext {
-				t.Fatalf("expected extension %q, got %q (filename=%q)", tc.ext, filepath.Ext(seenTmp), base)
+			if tc.ext != "" {
+				if filepath.Ext(base) != tc.ext {
+					t.Fatalf("expected extension %q, got %q (filename=%q)", tc.ext, filepath.Ext(base), base)
+				}
+			} else {
+				rest := strings.TrimPrefix(base, expectedPrefix)
+				if rest == "" || strings.Contains(rest, ".") {
+					t.Fatalf("expected no extra extension suffix after %q, got %q", expectedPrefix, base)
+				}
 			}
 		})
 	}
