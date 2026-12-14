@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -141,6 +142,48 @@ func GenerateMLDSA65(ctx context.Context, runner sys.Runner) (seed, verify strin
 	return seed, verify, nil
 }
 
+// GenerateVLESSKeys invokes `/usr/local/bin/xray vlessenc` via exec without a shell
+// and parses a matching (decryption, encryption) keypair.
+func GenerateVLESSKeys(ctx context.Context, runner sys.Runner) (decryption, encryption string, err error) {
+	if runner == nil {
+		runner = sys.ExecRunner{}
+	}
+	res, err := runner.Run(ctx, "/usr/local/bin/xray", "vlessenc")
+	if err != nil {
+		return "", "", fmt.Errorf("xray vlessenc failed: %w", err)
+	}
+	return parseVLESSencOutput(res.Stdout)
+}
+
+func parseVLESSencOutput(out string) (decryption, encryption string, err error) {
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, `"decryption"`) || strings.HasPrefix(lower, "decryption:") {
+			if idx := strings.IndexByte(line, ':'); idx >= 0 {
+				val := strings.Trim(strings.TrimSpace(line[idx+1:]), `", `)
+				if val != "" && decryption == "" {
+					decryption = val
+				}
+			}
+		} else if strings.HasPrefix(lower, `"encryption"`) || strings.HasPrefix(lower, "encryption:") {
+			if idx := strings.IndexByte(line, ':'); idx >= 0 {
+				val := strings.Trim(strings.TrimSpace(line[idx+1:]), `", `)
+				if val != "" && encryption == "" {
+					encryption = val
+				}
+			}
+		}
+		if decryption != "" && encryption != "" {
+			return decryption, encryption, nil
+		}
+	}
+	return "", "", fmt.Errorf("failed to parse xray vlessenc output: %s", out)
+}
+
 // GetXrayConfig loads Xray configuration & users (masking encrypted server private secrets).
 func GetXrayConfig(store *db.Store) (XrayConfigView, error) {
 	view := defaultXrayConfigView()
@@ -224,6 +267,15 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 	norm, privPlain, seedPlain, decPlain, err := normalizeAndValidateXray(store, req)
 	if err != nil {
 		return XrayConfigView{}, err
+	}
+
+	// Render and pre-validate Xray config.json BEFORE touching SQLite or Caddy FSM
+	jsonBytes, err := RenderXrayConfigJSON(norm, privPlain, seedPlain, decPlain)
+	if err != nil {
+		return XrayConfigView{}, err
+	}
+	if err := validateXrayConfigBytes(ctx, runner, jsonBytes); err != nil {
+		return XrayConfigView{}, fmt.Errorf("Xray 配置预校验失败（未修改数据库或 Caddy 状态）: %w", err)
 	}
 
 	// Persist config and users inside SQLite
@@ -342,12 +394,6 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 		return XrayConfigView{}, err
 	}
 
-	// Render Xray config.json
-	jsonBytes, err := RenderXrayConfigJSON(norm, privPlain, seedPlain, decPlain)
-	if err != nil {
-		return XrayConfigView{}, err
-	}
-
 	// Coordinate Caddy/Xray FSM cleanly:
 	// State B (Xray enabled + local 127.0.0.1:8443 xver=1): switch Caddy BEFORE restarting Xray.
 	// State A (Xray disabled or external target): update Xray FIRST, then switch Caddy to State A.
@@ -363,7 +409,7 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 		Content:    jsonBytes,
 		Mode:       0600,
 		ValidateCmd: func(tmp string) (string, []string) {
-			return "/usr/local/bin/xray", []string{"run", "-test", "-config", tmp}
+			return "/usr/local/bin/xray", []string{"run", "-test", "-format", "json", "-config", tmp}
 		},
 		ReloadService: "xray",
 		ReloadAction:  "restart",
@@ -378,6 +424,36 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 	}
 
 	return GetXrayConfig(store)
+}
+
+func validateXrayConfigBytes(ctx context.Context, runner sys.Runner, jsonBytes []byte) error {
+	tmpFile, err := os.CreateTemp("", ".xray-validate-*.json")
+	if err != nil {
+		return fmt.Errorf("create temp validation file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmpFile.Write(jsonBytes); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp validation file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp validation file: %w", err)
+	}
+
+	res, err := runner.Run(ctx, "/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", tmpPath)
+	if err != nil {
+		detail := strings.TrimSpace(res.Stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(res.Stdout)
+		}
+		if detail != "" {
+			return fmt.Errorf("%w | %s", err, detail)
+		}
+		return err
+	}
+	return nil
 }
 
 // RenderXrayConfigJSON builds the complete 2026 Xray-core JSON configuration.

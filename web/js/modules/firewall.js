@@ -2,6 +2,7 @@
   "use strict";
 
   var api = global.VpsApi;
+  var ui = global.VpsUI;
   var activeProto = "tcp";
   var fwTimer = null;
 
@@ -165,25 +166,19 @@
   }
 
   function openAddRuleModal() {
-    var host = document.getElementById("fw-modal-host");
-    host.innerHTML =
-      '<div class="modal-backdrop"><div class="modal-card" style="max-width:520px;">' +
-      '  <div class="modal-header" style="display:flex;justify-content:space-between;align-items:center;"><h3>添加防火墙规则</h3><button id="fw-m-close" class="btn btn-ghost btn-sm">关闭</button></div>' +
-      '  <div class="modal-body">' +
-      '    <div class="form-grid">' +
-      '      <div class="form-group"><label>协议</label><select id="fw-n-proto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="both">TCP + UDP</option></select></div>' +
-      '      <div class="form-group"><label>端口 / 范围</label><input id="fw-n-port" type="text" placeholder="8080 或 20000:30000"></div>' +
-      '      <div class="form-group"><label>来源 IP / CIDR</label><input id="fw-n-cidr" type="text" value="0.0.0.0/0"></div>' +
-      '      <div class="form-group"><label>IP 协议栈</label><select id="fw-n-ipver"><option value="both">IPv4 + IPv6</option><option value="v4">仅 IPv4</option><option value="v6">仅 IPv6</option></select></div>' +
-      '      <div class="form-group"><label>动作</label><select id="fw-n-act"><option value="ACCEPT">ACCEPT (放行)</option><option value="DROP">DROP (丢弃)</option></select></div>' +
-      '      <div class="form-group"><label>备注</label><input id="fw-n-cmt" type="text" placeholder="用途说明"></div>' +
-      '    </div>' +
-      '    <button id="fw-n-save" class="btn btn-primary" type="button">应用规则并启动 30s 倒计时</button>' +
-      '  </div>' +
-      '</div></div>';
+    var body =
+      '<div class="form-grid">' +
+      '  <div class="form-group"><label>协议</label><select id="fw-n-proto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="both">TCP + UDP</option></select></div>' +
+      '  <div class="form-group"><label>端口 / 范围</label><input id="fw-n-port" type="text" placeholder="8080 或 20000:30000"></div>' +
+      '  <div class="form-group"><label>来源 IP / CIDR</label><input id="fw-n-cidr" type="text" value="0.0.0.0/0"></div>' +
+      '  <div class="form-group"><label>IP 协议栈</label><select id="fw-n-ipver"><option value="both">IPv4 + IPv6</option><option value="v4">仅 IPv4</option><option value="v6">仅 IPv6</option></select></div>' +
+      '  <div class="form-group"><label>动作</label><select id="fw-n-act"><option value="ACCEPT">ACCEPT (放行)</option><option value="DROP">DROP (丢弃)</option></select></div>' +
+      '  <div class="form-group"><label>备注</label><input id="fw-n-cmt" type="text" placeholder="用途说明"></div>' +
+      '</div>' +
+      '<button id="fw-n-save" class="btn btn-primary" type="button">应用规则并启动 30s 倒计时</button>';
+    ui.openModal("fw-modal-host", "添加防火墙规则", body, "", 540);
 
     document.getElementById("fw-n-proto").value = activeProto;
-    document.getElementById("fw-m-close").addEventListener("click", function () { host.innerHTML = ""; });
     document.getElementById("fw-n-save").addEventListener("click", async function () {
       try {
         var r = await api.post("/api/firewall/rules", {
@@ -195,7 +190,7 @@
           comment: document.getElementById("fw-n-cmt").value.trim(),
           enabled: true
         });
-        host.innerHTML = "";
+        ui.closeModal("fw-modal-host");
         renderDeadManBanner(r.snapshot);
         loadRules();
       } catch (err) { api.toast(err.message, "error"); }
@@ -208,9 +203,19 @@
     try {
       var st = await api.get("/api/firewall/traffic");
       var cfg = st.config || {};
+      var ifaces = st.interfaces || [];
       var pct = Math.min(100, Math.round((st.percent || 0) * 10) / 10);
-      var barColor = pct >= 90 ? "#EF4444" : (pct >= 80 ? "#F59E0B" : "#10B981");
+      var barColor = pct >= 90 ? "#cf222e" : (pct >= 80 ? "#9a6700" : "#1a7f37");
       var tripped = !!st.tripped_at;
+
+      var curIface = cfg.iface || "";
+      var matchedIface = false;
+      var ifaceOpts = ifaces.map(function (ifi) {
+        if (ifi.name === curIface) matchedIface = true;
+        var extra = [ifi.ipv4 || "", ifi.is_default ? "默认出口" : ""].filter(Boolean).join(" · ");
+        return '<option value="' + api.esc(ifi.name) + '">' + api.esc(ifi.name + (extra ? " (" + extra + ")" : "")) + '</option>';
+      }).join("");
+      ifaceOpts += '<option value="__custom__">手动输入自定义网卡...</option>';
 
       card.innerHTML =
         '<div class="card-header" style="flex-wrap:wrap;">' +
@@ -224,21 +229,43 @@
         '    <span>本月累计出站：<strong class="mono">' + (st.accumulated_gb || 0).toFixed(2) + ' GB</strong> / ' + (cfg.limit_gb || 180) + ' GB</span>' +
         '    <span class="mono">' + pct + '%</span>' +
         '  </div>' +
-        '  <div style="height:10px;background:#E2E8F0;border-radius:999px;overflow:hidden;margin-bottom:16px;"><div style="width:' + pct + '%;height:100%;background:' + barColor + ';"></div></div>' +
+        '  <div style="height:8px;background:#eaeef2;border-radius:999px;overflow:hidden;margin-bottom:16px;"><div style="width:' + pct + '%;height:100%;background:' + barColor + ';"></div></div>' +
         (tripped ? '<div class="alert alert-danger">已于 ' + api.esc(new Date(st.tripped_at).toLocaleString()) + ' 触发熔断，暂停服务：' + api.esc((st.tripped_services || []).join(", ")) + '</div>' : '') +
         '  <div class="form-grid">' +
-        '    <div class="form-group"><label>监控网卡接口</label><input id="tr-iface" type="text" value="' + api.esc(cfg.iface || "") + '"></div>' +
+        '    <div class="form-group">' +
+        '      <label>监控网卡接口 ' + ui.tip("宿主机监控网卡", "作用：读取该网卡 /sys/class/net/<iface>/statistics/tx_bytes 统计月出站流量。默认自动识别公网出口网卡。") + '</label>' +
+        '      <select id="tr-iface-sel">' + ifaceOpts + '</select>' +
+        '      <input id="tr-iface-custom" type="text" class="' + (matchedIface || !curIface ? "hidden" : "") + '" style="margin-top:6px;" placeholder="输入自定义网卡名，如 eth0" value="' + api.esc(curIface) + '">' +
+        '    </div>' +
         '    <div class="form-group"><label>月出站熔断阈值 (GB)</label><input id="tr-limit" type="number" value="' + (cfg.limit_gb || 180) + '"></div>' +
         '    <div class="form-group"><label>每月重置日 (1-28)</label><input id="tr-reset" type="number" min="1" max="28" value="' + (cfg.reset_day || 1) + '"></div>' +
         '    <div class="form-group" style="justify-content:flex-end;">' +
-        '      <label class="check-row"><input id="tr-en" type="checkbox" ' + (cfg.enabled ? "checked" : "") + '> 启用流量熔断护盾</label>' +
-        '      <label class="check-row" style="margin-top:6px;color:#B91C1C;"><input id="tr-shut" type="checkbox" ' + (cfg.auto_shutdown ? "checked" : "") + '> 超限安全关机（高危，需谨慎开启）</label>' +
+        '      <label class="checkbox-row"><input id="tr-en" type="checkbox" ' + (cfg.enabled ? "checked" : "") + '> 启用流量熔断护盾</label>' +
+        '      <label class="checkbox-row" style="margin-top:6px;color:var(--danger);"><input id="tr-shut" type="checkbox" ' + (cfg.auto_shutdown ? "checked" : "") + '> 超限安全关机（高危，需谨慎开启）</label>' +
         '    </div>' +
         '  </div>' +
         '  <button id="tr-save" class="btn btn-primary btn-sm" type="button">保存流量熔断策略</button>' +
         '</div>';
 
+      var selEl = document.getElementById("tr-iface-sel");
+      var customEl = document.getElementById("tr-iface-custom");
+      if (matchedIface) {
+        selEl.value = curIface;
+      } else if (curIface) {
+        selEl.value = "__custom__";
+        customEl.classList.remove("hidden");
+      } else if (ifaces.length > 0) {
+        selEl.value = ifaces[0].name;
+      } else {
+        selEl.value = "__custom__";
+        customEl.classList.remove("hidden");
+      }
+      selEl.addEventListener("change", function () {
+        customEl.classList.toggle("hidden", selEl.value !== "__custom__");
+      });
+
       document.getElementById("tr-save").addEventListener("click", async function () {
+        var ifaceVal = selEl.value === "__custom__" ? customEl.value.trim() : selEl.value;
         var shut = document.getElementById("tr-shut").checked;
         if (shut) {
           var ok = await api.confirm("开启超限安全关机", "达到 100% 阈值时系统将执行关机，必须到云控制台重启。确定启用吗？");
@@ -247,7 +274,7 @@
         try {
           await api.put("/api/firewall/traffic", {
             enabled: document.getElementById("tr-en").checked,
-            iface: document.getElementById("tr-iface").value.trim(),
+            iface: ifaceVal,
             limit_gb: parseInt(document.getElementById("tr-limit").value, 10) || 180,
             reset_day: parseInt(document.getElementById("tr-reset").value, 10) || 1,
             auto_shutdown: shut

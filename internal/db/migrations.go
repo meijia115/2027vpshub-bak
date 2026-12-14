@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 )
 
@@ -8,6 +9,7 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	fn      func(tx *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -341,6 +343,59 @@ CREATE TABLE IF NOT EXISTS backup_records (
 );
 `,
 	},
+	{
+		version: 2,
+		name:    "keepalive_browse_and_schedule",
+		fn:      migrateKeepaliveV2,
+	},
+}
+
+func migrateKeepaliveV2(tx *sql.Tx) error {
+	rows, err := tx.Query(`PRAGMA table_info(keepalive_sites)`)
+	if err != nil {
+		return fmt.Errorf("inspect keepalive_sites columns: %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table_info(keepalive_sites): %w", scanErr)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	cols := []struct {
+		name string
+		def  string
+	}{
+		{"browse_min_seconds", "INTEGER NOT NULL DEFAULT 15"},
+		{"browse_max_seconds", "INTEGER NOT NULL DEFAULT 45"},
+		{"schedule_mode", "TEXT NOT NULL DEFAULT 'interval'"},
+		{"interval_jitter_hours", "INTEGER NOT NULL DEFAULT 6"},
+		{"cron_expr", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, c := range cols {
+		if existing[c.name] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE keepalive_sites ADD COLUMN %s %s", c.name, c.def)
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("add column %s to keepalive_sites: %w", c.name, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) migrate() error {
@@ -367,9 +422,17 @@ func (s *Store) migrate() error {
 		if err != nil {
 			return fmt.Errorf("begin migration %d: %w", m.version, err)
 		}
-		if _, err := tx.Exec(m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("execute migration %d (%s): %w", m.version, m.name, err)
+		if m.sql != "" {
+			if _, err := tx.Exec(m.sql); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("execute migration %d (%s): %w", m.version, m.name, err)
+			}
+		}
+		if m.fn != nil {
+			if err := m.fn(tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("execute migration %d (%s): %w", m.version, m.name, err)
+			}
 		}
 		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.version, m.name); err != nil {
 			_ = tx.Rollback()

@@ -3,6 +3,9 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"strconv"
@@ -110,6 +113,103 @@ func (s *Server) handleSitesDelete(w http.ResponseWriter, r *http.Request) {
 		actor = sess.Username
 	}
 	_ = s.store.AddAuditLog(actor, "site_delete", strconv.FormatInt(id, 10), "site removed", auth.ExtractClientIP(r), "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSitesUpload(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效站点 ID")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, webmgr.MaxSiteUploadBytes)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("单次上传大小不能超过 %d MiB", webmgr.MaxSiteUploadBytes>>20))
+			return
+		}
+		writeError(w, http.StatusBadRequest, "解析上传表单失败: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+
+	var fileHeaders []*multipart.FileHeader
+	if r.MultipartForm != nil {
+		fileHeaders = append(fileHeaders, r.MultipartForm.File["files"]...)
+		fileHeaders = append(fileHeaders, r.MultipartForm.File["file"]...)
+	}
+
+	opts := webmgr.SiteUploadOptions{
+		StripTopDir:        r.FormValue("strip_top_dir") != "false",
+		CleanBeforeExtract: r.FormValue("clean_before_extract") == "true",
+	}
+	res, err := webmgr.HandleSiteUpload(s.store, id, fileHeaders, opts)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sess, _ := auth.SessionFromContext(r.Context())
+	actor := "admin"
+	if sess != nil {
+		actor = sess.Username
+	}
+	_ = s.store.AddAuditLog(actor, "site_upload", strconv.FormatInt(id, 10),
+		fmt.Sprintf("files=%d bytes=%d", res.FileCount, res.TotalBytes), auth.ExtractClientIP(r), "ok")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"root_path":  res.RootPath,
+		"file_count": res.FileCount,
+		"total_bytes": res.TotalBytes,
+	})
+}
+
+func (s *Server) handleSitesListFiles(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效站点 ID")
+		return
+	}
+	subdir := r.URL.Query().Get("subdir")
+	rootPath, curSub, entries, err := webmgr.ListSiteFiles(s.store, id, subdir)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"root_path": rootPath,
+		"subdir":    curSub,
+		"entries":   entries,
+	})
+}
+
+func (s *Server) handleSitesDeleteFile(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效站点 ID")
+		return
+	}
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" {
+		var req struct {
+			Path string `json:"path"`
+		}
+		_ = decodeJSON(r, &req)
+		relPath = strings.TrimSpace(req.Path)
+	}
+	if err := webmgr.DeleteSiteFile(s.store, id, relPath); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sess, _ := auth.SessionFromContext(r.Context())
+	actor := "admin"
+	if sess != nil {
+		actor = sess.Username
+	}
+	_ = s.store.AddAuditLog(actor, "site_file_delete", strconv.FormatInt(id, 10), relPath, auth.ExtractClientIP(r), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

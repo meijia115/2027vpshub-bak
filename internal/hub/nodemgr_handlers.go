@@ -103,6 +103,20 @@ func (s *Server) handleXrayGenUUID(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"uuid": u})
 }
 
+func (s *Server) handleXrayGenVLESS(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	dec, enc, err := nodemgr.GenerateVLESSKeys(ctx, s.runner)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"decryption": dec,
+		"encryption": enc,
+	})
+}
+
 func (s *Server) handleXrayPreview(w http.ResponseWriter, _ *http.Request) {
 	txt, err := nodemgr.PreviewXrayConfigJSON(s.store)
 	if err != nil {
@@ -203,7 +217,10 @@ func (s *Server) handleDaeGet(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"config": cfg})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":     cfg,
+		"interfaces": sys.ListNetworkInterfaces(),
+	})
 }
 
 func (s *Server) handleDaeSave(w http.ResponseWriter, r *http.Request) {

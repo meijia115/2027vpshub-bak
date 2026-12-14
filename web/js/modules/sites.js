@@ -2,6 +2,7 @@
   "use strict";
 
   var api = global.VpsApi;
+  var ui = global.VpsUI;
   var activeSub = "sites";
   var sitesData = { sites: [], fsm: {}, presets: [], panel: {} };
   var certsData = { certs: [], acme_settings: {} };
@@ -181,7 +182,11 @@
       if (s.is_panel) badges.push('<span class="pill pill-gray">控制面板</span>');
       if (badges.length === 0) badges.push('<span style="color:#94A3B8;">-</span>');
 
-      var btns = '<button class="btn btn-ghost btn-sm" data-sact="edit" data-id="' + s.id + '">编辑</button> ';
+      var btns = '';
+      if (s.site_type === "static" || s.site_type === "php") {
+        btns += '<button class="btn btn-ghost btn-sm" data-sact="files" data-id="' + s.id + '">上传程序 / 文件管理</button> ';
+      }
+      btns += '<button class="btn btn-ghost btn-sm" data-sact="edit" data-id="' + s.id + '">编辑</button> ';
       if (!s.is_panel) {
         btns += '<button class="btn btn-danger-outline btn-sm" data-sact="del" data-id="' + s.id + '">删除</button>';
       }
@@ -201,6 +206,7 @@
         var id = parseInt(b.getAttribute("data-id"), 10);
         var act = b.getAttribute("data-sact");
         var site = (sitesData.sites || []).find(function (x) { return x.id === id; });
+        if (act === "files" && site) openSiteFilesModal(site);
         if (act === "edit" && site) openSiteModal(site);
         if (act === "del" && site) deleteSiteConfirm(site);
       });
@@ -239,19 +245,41 @@
       '  <div class="form-group"><label>站点类型</label><select id="site-type" ' + (s.is_panel ? "disabled" : "") + '><option value="static">静态站点</option><option value="php">PHP 8.3 站点</option><option value="proxy">反向代理</option>' + (s.is_panel ? '<option value="panel">面板入口</option>' : '') + '</select></div>' +
       '</div>' +
       '<div class="form-group"><label>绑定证书域名（留空默认同域名或使用自签兜底）</label><select id="site-cert"><option value="">自动匹配 / 自签兜底</option>' + certs + '</select></div>' +
-      '<div id="site-dir-wrap" class="form-group"><label>网站根目录</label><input id="site-root" type="text" placeholder="/var/www/example.com" value="' + api.esc(s.root_path) + '"></div>' +
+      '<div id="site-dir-wrap" class="form-group">' +
+      '  <label>网站根目录</label>' +
+      '  <input id="site-root" type="text" placeholder="/var/www/example.com" value="' + api.esc(s.root_path) + '">' +
+      '  <div class="form-hint">默认自动创建 <code>/var/www/&lt;域名&gt;</code></div>' +
+      '</div>' +
       '<div id="site-php-wrap" class="form-group hidden"><label>PHP-FPM Unix Socket</label><input id="site-sock" type="text" value="' + api.esc(s.php_fpm_sock || "/run/php/php8.3-fpm.sock") + '"></div>' +
       '<div id="site-proxy-wrap" class="hidden">' +
       '  <div class="form-group"><label>反代上游地址</label><input id="site-upstream" type="text" placeholder="http://127.0.0.1:8080" value="' + api.esc(s.upstream_url) + '"></div>' +
-      '  <div class="btn-row" style="margin-bottom:12px;flex-wrap:wrap;">' + presetBtns + '</div>' +
+      '  <div class="btn-row" style="margin-bottom:12px;">' + presetBtns + '</div>' +
       '</div>' +
-      '<div class="form-group"><label>附加 Caddyfile 指令（可选）</label><textarea id="site-extra" rows="3" style="width:100%;padding:8px;border:1px solid #E2E8F0;border-radius:7px;font-family:monospace;font-size:12px;">' + api.esc(s.extra_caddy_snippet || "") + '</textarea></div>' +
-      '<div class="form-group"><label class="check-row"><input id="site-enabled" type="checkbox" ' + (s.enabled ? "checked" : "") + '> 启用该站点</label></div>' +
+      '<div class="form-group"><label>附加 Caddyfile 指令（可选）</label><textarea id="site-extra" rows="3">' + api.esc(s.extra_caddy_snippet || "") + '</textarea></div>' +
+      '<div class="form-group"><label class="checkbox-row"><input id="site-enabled" type="checkbox" ' + (s.enabled ? "checked" : "") + '> 启用该站点</label></div>' +
       '<button id="site-save-btn" class="btn btn-primary" type="button">' + (isEdit ? "保存并校验重载 Caddy" : "创建并校验重载 Caddy") + '</button>';
 
     showModal(isEdit ? ("编辑站点 · " + s.domain) : "新建 Caddy 站点", body);
     document.getElementById("site-type").value = s.site_type;
     document.getElementById("site-cert").value = s.cert_domain || "";
+
+    var domainInput = document.getElementById("site-domain");
+    var rootInput = document.getElementById("site-root");
+    var rootManuallyEdited = isEdit && s.root_path !== "";
+    if (!isEdit && domainInput.value.trim() && !rootInput.value.trim()) {
+      rootInput.value = "/var/www/" + domainInput.value.trim();
+    }
+    domainInput.addEventListener("input", function () {
+      if (!isEdit && !rootManuallyEdited) {
+        var dom = domainInput.value.trim();
+        rootInput.value = dom ? ("/var/www/" + dom) : "";
+      }
+    });
+    rootInput.addEventListener("input", function () {
+      if (!isEdit) {
+        rootManuallyEdited = rootInput.value.trim() !== "";
+      }
+    });
 
     function syncTypeVisibility() {
       var t = document.getElementById("site-type").value;
@@ -491,24 +519,185 @@
     });
   }
 
-  function showModal(title, bodyHTML) {
-    var host = document.getElementById("sites-modal-host");
-    host.innerHTML =
-      '<div class="modal-backdrop">' +
-      '  <div class="modal-card" style="max-width:660px;max-height:90vh;display:flex;flex-direction:column;">' +
-      '    <div class="modal-header" style="display:flex;justify-content:space-between;align-items:center;">' +
-      '      <h3>' + api.esc(title) + '</h3>' +
-      '      <button id="sites-m-close" class="btn btn-ghost btn-sm" type="button">关闭</button>' +
-      '    </div>' +
-      '    <div class="modal-body" style="overflow-y:auto;">' + bodyHTML + '</div>' +
+  function openSiteFilesModal(site) {
+    var currentSubdir = "";
+    var selectedFiles = [];
+
+    function formatSize(n) {
+      n = Number(n || 0);
+      if (n < 1024) return n + " B";
+      if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+      return (n / 1048576).toFixed(2) + " MB";
+    }
+
+    var body =
+      '<div class="gh-notice" style="margin-bottom:12px;">' +
+      '  目标站点目录：<code id="sf-root-disp">' + api.esc(site.root_path || ("/var/www/" + site.domain)) + '</code>' +
+      '</div>' +
+      '<div id="sf-dropzone" class="gh-dropzone">' +
+      '  <div style="font-weight:600;margin-bottom:4px;">拖拽文件或压缩包到此处，或点击选择</div>' +
+      '  <div style="font-size:12px;color:var(--muted);">支持 <code>.zip</code>、<code>.tar.gz</code> / <code>.tgz</code>（自动防路径穿越与符号链接拦截）或单/多网页与 PHP 文件，单次上限 128 MiB</div>' +
+      '  <input id="sf-file-input" type="file" multiple style="display:none;">' +
+      '  <div id="sf-picked-info" class="mono" style="margin-top:8px;font-size:12px;color:var(--accent);"></div>' +
+      '</div>' +
+      '<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">' +
+      '  <label class="checkbox-row"><input id="sf-strip" type="checkbox" checked> 自动剥离顶层单文件夹（strip_top_dir，避免 /my-site/index.php 套娃目录）</label>' +
+      '  <label class="checkbox-row" style="color:var(--danger);"><input id="sf-clean" type="checkbox"> 解压/上传前清空站点旧文件（需二次确认）</label>' +
+      '</div>' +
+      '<div id="sf-prog-wrap" class="hidden" style="margin-top:10px;">' +
+      '  <div style="font-size:12px;margin-bottom:4px;">上传进度：<span id="sf-prog-txt">0%</span></div>' +
+      '  <div style="height:6px;background:#eaeef2;border-radius:999px;overflow:hidden;"><div id="sf-prog-bar" style="width:0%;height:100%;background:var(--accent);"></div></div>' +
+      '</div>' +
+      '<div class="btn-row" style="margin-top:12px;margin-bottom:16px;">' +
+      '  <button id="sf-upload-btn" class="btn btn-primary btn-sm" type="button">上传并部署到站点目录</button>' +
+      '  <button id="sf-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新文件列表</button>' +
+      '</div>' +
+      '<div class="gh-box">' +
+      '  <div class="gh-box-header">' +
+      '    <div id="sf-breadcrumb" class="mono" style="font-size:12px;">/</div>' +
+      '    <button id="sf-up-btn" class="btn btn-ghost btn-xs hidden" type="button">返回上级目录</button>' +
+      '  </div>' +
+      '  <div class="table-wrap" style="max-height:280px;overflow-y:auto;">' +
+      '    <table><thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody id="sf-files-tbody"><tr><td colspan="4">加载中...</td></tr></tbody></table>' +
       '  </div>' +
       '</div>';
-    document.getElementById("sites-m-close").addEventListener("click", closeModal);
+
+    ui.openModal("sites-modal-host", "网站程序上传与文件管理 · " + site.domain, body, "", 780);
+
+    var dropzone = document.getElementById("sf-dropzone");
+    var fileInput = document.getElementById("sf-file-input");
+    var pickedEl = document.getElementById("sf-picked-info");
+
+    function updatePickedDisplay(files) {
+      selectedFiles = Array.prototype.slice.call(files || []);
+      if (!selectedFiles.length) {
+        pickedEl.textContent = "";
+        return;
+      }
+      var total = selectedFiles.reduce(function (acc, f) { return acc + (f.size || 0); }, 0);
+      pickedEl.textContent = "已选择 " + selectedFiles.length + " 个文件 (" + formatSize(total) + "): " + selectedFiles.map(function (f) { return f.name; }).join(", ");
+    }
+
+    dropzone.addEventListener("click", function () { fileInput.click(); });
+    fileInput.addEventListener("change", function () { updatePickedDisplay(fileInput.files); });
+    dropzone.addEventListener("dragover", function (e) { e.preventDefault(); dropzone.classList.add("dragover"); });
+    dropzone.addEventListener("dragleave", function () { dropzone.classList.remove("dragover"); });
+    dropzone.addEventListener("drop", function (e) {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer && e.dataTransfer.files) {
+        updatePickedDisplay(e.dataTransfer.files);
+      }
+    });
+
+    async function loadDir(subdir) {
+      currentSubdir = subdir || "";
+      var tb = document.getElementById("sf-files-tbody");
+      var bc = document.getElementById("sf-breadcrumb");
+      var upBtn = document.getElementById("sf-up-btn");
+      if (!tb) return;
+      tb.innerHTML = '<tr><td colspan="4">加载中...</td></tr>';
+      try {
+        var r = await api.get("/api/sites/" + site.id + "/files?subdir=" + encodeURIComponent(currentSubdir));
+        if (bc) bc.textContent = "/" + (r.subdir || "");
+        if (upBtn) upBtn.classList.toggle("hidden", !r.subdir);
+        var rootDisp = document.getElementById("sf-root-disp");
+        if (rootDisp && r.root_path) rootDisp.textContent = r.root_path;
+
+        var entries = r.entries || [];
+        if (!entries.length) {
+          tb.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">当前目录为空</td></tr>';
+          return;
+        }
+        tb.innerHTML = entries.map(function (ent) {
+          var nameCell = ent.is_dir
+            ? '<button type="button" class="btn btn-ghost btn-xs sf-cd" data-path="' + api.esc(ent.path) + '">📁 ' + api.esc(ent.name) + '/</button>'
+            : '<span class="mono">' + api.esc(ent.name) + '</span>';
+          return '<tr>' +
+            '<td>' + nameCell + '</td>' +
+            '<td class="mono">' + (ent.is_dir ? "-" : formatSize(ent.size)) + '</td>' +
+            '<td style="font-size:12px;">' + api.esc(new Date(ent.mod_time).toLocaleString()) + '</td>' +
+            '<td><button type="button" class="btn btn-danger-outline btn-xs sf-del" data-path="' + api.esc(ent.path) + '" data-name="' + api.esc(ent.name) + '">删除</button></td>' +
+            '</tr>';
+        }).join("");
+
+        tb.querySelectorAll(".sf-cd").forEach(function (b) {
+          b.addEventListener("click", function () { loadDir(b.getAttribute("data-path")); });
+        });
+        tb.querySelectorAll(".sf-del").forEach(function (b) {
+          b.addEventListener("click", async function () {
+            var p = b.getAttribute("data-path");
+            var ok = await api.confirm("删除站点文件", "确定删除 " + p + " 吗？删除后不可恢复。");
+            if (!ok) return;
+            try {
+              await api.del("/api/sites/" + site.id + "/files?path=" + encodeURIComponent(p));
+              api.toast("已删除 " + b.getAttribute("data-name"), "success");
+              loadDir(currentSubdir);
+            } catch (err) { api.toast(err.message, "error"); }
+          });
+        });
+      } catch (err) {
+        tb.innerHTML = '<tr><td colspan="4" style="color:var(--danger);">加载失败: ' + api.esc(err.message) + '</td></tr>';
+      }
+    }
+
+    document.getElementById("sf-up-btn").addEventListener("click", function () {
+      var parts = currentSubdir.split("/").filter(Boolean);
+      parts.pop();
+      loadDir(parts.join("/"));
+    });
+    document.getElementById("sf-refresh-btn").addEventListener("click", function () { loadDir(currentSubdir); });
+
+    document.getElementById("sf-upload-btn").addEventListener("click", async function () {
+      if (!selectedFiles.length) {
+        api.toast("请先选择或拖入要上传的文件/压缩包", "error");
+        return;
+      }
+      var cleanBefore = document.getElementById("sf-clean").checked;
+      if (cleanBefore) {
+        var ok = await api.confirm("清空旧文件确认", "已勾选「上传前清空站点旧文件」，将删除 " + (site.root_path || site.domain) + " 下现有全部内容，确定继续？");
+        if (!ok) return;
+      }
+      var fd = new FormData();
+      fd.append("strip_top_dir", document.getElementById("sf-strip").checked ? "true" : "false");
+      fd.append("clean_before_extract", cleanBefore ? "true" : "false");
+      selectedFiles.forEach(function (f) { fd.append("files", f); });
+
+      var btn = document.getElementById("sf-upload-btn");
+      var progWrap = document.getElementById("sf-prog-wrap");
+      var progBar = document.getElementById("sf-prog-bar");
+      var progTxt = document.getElementById("sf-prog-txt");
+      btn.disabled = true;
+      progWrap.classList.remove("hidden");
+      progBar.style.width = "0%";
+      progTxt.textContent = "0%";
+
+      try {
+        var res = await api.upload("/api/sites/" + site.id + "/upload", fd, function (pct) {
+          progBar.style.width = pct + "%";
+          progTxt.textContent = pct + "%";
+        });
+        api.toast("部署成功：共写入 " + res.file_count + " 个文件 (" + formatSize(res.total_bytes) + ")", "success");
+        selectedFiles = [];
+        fileInput.value = "";
+        pickedEl.textContent = "";
+        loadDir("");
+      } catch (err) {
+        api.toast("上传部署失败: " + err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    loadDir("");
+  }
+
+  function showModal(title, bodyHTML) {
+    ui.openModal("sites-modal-host", title, bodyHTML, "", 680);
   }
 
   function closeModal() {
-    var host = document.getElementById("sites-modal-host");
-    if (host) host.innerHTML = "";
+    ui.closeModal("sites-modal-host");
   }
 
   global.VpsModules = global.VpsModules || {};

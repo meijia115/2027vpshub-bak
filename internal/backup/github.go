@@ -310,7 +310,8 @@ func DownloadGitHubBackupAsset(ctx context.Context, store *db.Store, apiBase str
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("下载备份资产失败: HTTP %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, formatGitHubAPIError("下载备份资产", resp.StatusCode, raw)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
 }
@@ -383,6 +384,10 @@ func matchCronField(field string, val, minVal, maxVal int) bool {
 }
 
 func createGitHubRelease(ctx context.Context, client *http.Client, apiBase, repo, pat, tag, body string) (int64, string, error) {
+	return createGitHubReleaseWithRetry(ctx, client, apiBase, repo, pat, tag, body, true)
+}
+
+func createGitHubReleaseWithRetry(ctx context.Context, client *http.Client, apiBase, repo, pat, tag, body string, allowEmptyInit bool) (int64, string, error) {
 	payload, _ := json.Marshal(map[string]any{
 		"tag_name":   tag,
 		"name":       "VPS Hub Backup " + tag,
@@ -405,8 +410,14 @@ func createGitHubRelease(ctx context.Context, client *http.Client, apiBase, repo
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode == http.StatusUnprocessableEntity && allowEmptyInit && isGitHubEmptyRepoError(raw) {
+		if initErr := initEmptyBackupRepo(ctx, client, apiBase, repo, pat); initErr != nil {
+			return 0, "", fmt.Errorf("检测到空仓库且自动初始化 BACKUPS.md 失败: %w", initErr)
+		}
+		return createGitHubReleaseWithRetry(ctx, client, apiBase, repo, pat, tag, body, false)
+	}
 	if resp.StatusCode >= 300 {
-		return 0, "", fmt.Errorf("创建 GitHub Release 失败 (HTTP %d): %s", resp.StatusCode, string(raw))
+		return 0, "", formatGitHubAPIError("创建 GitHub Release", resp.StatusCode, raw)
 	}
 	var out struct {
 		ID        int64  `json:"id"`
@@ -417,6 +428,50 @@ func createGitHubRelease(ctx context.Context, client *http.Client, apiBase, repo
 	}
 	uploadBase := strings.SplitN(out.UploadURL, "{", 2)[0]
 	return out.ID, uploadBase, nil
+}
+
+func isGitHubEmptyRepoError(raw []byte) bool {
+	lower := strings.ToLower(string(raw))
+	return strings.Contains(lower, "empty") ||
+		strings.Contains(lower, "no commits") ||
+		strings.Contains(lower, "reference does not exist") ||
+		strings.Contains(lower, "published releases must have a valid tag")
+}
+
+func initEmptyBackupRepo(ctx context.Context, client *http.Client, apiBase, repo, pat string) error {
+	contentsURL := fmt.Sprintf("%s/repos/%s/contents/BACKUPS.md", apiBase, repo)
+	initContent := "# VPS Hub Encrypted Backups Ledger\n\n> Initialized automatically by VPS Hub for encrypted backups.\n"
+	putBody, _ := json.Marshal(map[string]any{
+		"message": "chore(backup): initialize repository with BACKUPS.md",
+		"content": base64.StdEncoding.EncodeToString([]byte(initContent)),
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, contentsURL, bytes.NewReader(putBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+pat)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "VPS-Hub/1.0")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return formatGitHubAPIError("初始化空仓库 BACKUPS.md", resp.StatusCode, b)
+	}
+	return nil
+}
+
+func formatGitHubAPIError(action string, status int, rawBody []byte) error {
+	bodyStr := strings.TrimSpace(string(rawBody))
+	if status == http.StatusForbidden && strings.Contains(bodyStr, "Resource not accessible by personal access token") {
+		return fmt.Errorf("%s失败 (HTTP 403): Fine-grained PAT 权限不足。请前往 GitHub PAT 设置确认：①「Repository access」已选中目标备份仓库；②「Repository permissions -> Contents」已设为「Read and write」。原始信息: %s", action, bodyStr)
+	}
+	return fmt.Errorf("%s失败 (HTTP %d): %s", action, status, bodyStr)
 }
 
 func uploadReleaseAsset(ctx context.Context, client *http.Client, uploadBase, pat, filename string, data []byte) error {
@@ -437,7 +492,7 @@ func uploadReleaseAsset(ctx context.Context, client *http.Client, uploadBase, pa
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return fmt.Errorf("上传 Release 资产失败 (HTTP %d): %s", resp.StatusCode, string(raw))
+		return formatGitHubAPIError("上传 Release 资产", resp.StatusCode, raw)
 	}
 	return nil
 }
@@ -458,7 +513,7 @@ func listGitHubBackupReleases(ctx context.Context, client *http.Client, apiBase,
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("读取 GitHub Releases 失败 (HTTP %d): %s", resp.StatusCode, string(raw))
+		return nil, formatGitHubAPIError("读取 GitHub Releases", resp.StatusCode, raw)
 	}
 
 	var rels []struct {
@@ -608,7 +663,7 @@ func updateSanitizedBackupsMD(ctx context.Context, client *http.Client, apiBase,
 	defer putResp.Body.Close()
 	if putResp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(putResp.Body, 1<<20))
-		return fmt.Errorf("更新 BACKUPS.md 失败 (HTTP %d): %s", putResp.StatusCode, string(b))
+		return formatGitHubAPIError("更新 BACKUPS.md", putResp.StatusCode, b)
 	}
 	return nil
 }

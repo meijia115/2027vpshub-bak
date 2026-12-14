@@ -3,6 +3,7 @@ package nodemgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -304,5 +305,101 @@ func TestGeoIPDatProtobufRoundTripAndDaeSynthesis(t *testing.T) {
 		if !strings.Contains(daeCfg, want) {
 			t.Fatalf("config.dae missing %q:\n%s", want, daeCfg)
 		}
+	}
+}
+
+type preValidateFailRunner struct {
+	cmds []recordedCmd
+}
+
+func (f *preValidateFailRunner) Run(_ context.Context, bin string, args ...string) (sys.CommandResult, error) {
+	f.cmds = append(f.cmds, recordedCmd{bin: bin, args: append([]string(nil), args...)})
+	if bin == "/usr/local/bin/xray" && len(args) >= 2 && args[0] == "run" && args[1] == "-test" {
+		// Verify temp file preserves .json suffix
+		tmpPath := args[len(args)-1]
+		if filepath.Ext(tmpPath) != ".json" {
+			return sys.CommandResult{}, errors.New("expected .json temp file for xray -test, got " + tmpPath)
+		}
+		return sys.CommandResult{Stderr: "Failed to start: invalid test config", ExitCode: 23}, errors.New("xray test failed")
+	}
+	return sys.CommandResult{}, nil
+}
+
+func TestXrayPreValidationFailureLeavesSQLiteAndCaddyIntact(t *testing.T) {
+	store, paths := newTestStore(t)
+	if err := os.WriteFile(paths.CaddyfilePath, []byte("# original caddy state A\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uuid, err := GenerateUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &preValidateFailRunner{}
+	_, err = SaveXrayConfig(context.Background(), paths, store, runner, XrayConfigView{
+		Enabled:       true,
+		Transport:     "raw",
+		ListenPort:    443,
+		RealityTarget: "127.0.0.1:8443",
+		RealityXver:   1,
+		ServerNames:   []string{"fail.example.com"},
+		PrivateKey:    priv,
+		PublicKey:     pub,
+		ShortIDs:      []string{"abcd1234"},
+		Users:         []XrayUser{{UUID: uuid, Email: "u1", Flow: "xtls-rprx-vision", Fingerprint: "chrome", SpiderX: "/", Enabled: true}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid test config") {
+		t.Fatalf("expected xray pre-validation error, got: %v", err)
+	}
+
+	// SQLite xray_config row must NOT have been inserted/updated
+	var count int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM xray_config`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected xray_config table to remain empty after failed pre-validation, got %d rows", count)
+	}
+
+	// Caddyfile must remain untouched in State A
+	caddyBytes, err := os.ReadFile(paths.CaddyfilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(caddyBytes) != "# original caddy state A\n" {
+		t.Fatalf("expected Caddyfile unchanged after failed pre-validation, got %q", string(caddyBytes))
+	}
+
+	// Xray config.json must NOT have been written
+	if _, err := os.Stat(paths.XrayConfigPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to exist after failed pre-validation", paths.XrayConfigPath)
+	}
+}
+
+func TestParseVLESSencOutput(t *testing.T) {
+	sample := `Choose one of the following methods:
+Authentication: X25519, not Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.abc123",
+"encryption": "mlkem768x25519plus.native.0rtt.def456",
+
+Authentication: ML-KEM-768
+"decryption": "ignored-second-dec",
+"encryption": "ignored-second-enc",
+`
+	dec, enc, err := parseVLESSencOutput(sample)
+	if err != nil {
+		t.Fatalf("parseVLESSencOutput failed: %v", err)
+	}
+	if dec != "mlkem768x25519plus.native.600s.abc123" || enc != "mlkem768x25519plus.native.0rtt.def456" {
+		t.Fatalf("unexpected parsed vlessenc pair: dec=%q enc=%q", dec, enc)
+	}
+
+	if _, _, err := parseVLESSencOutput("invalid output without keys"); err == nil {
+		t.Fatal("expected error for malformed vlessenc output")
 	}
 }

@@ -122,6 +122,7 @@ func (s *Server) handleTrafficGet(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	st.Interfaces = sys.ListNetworkInterfaces()
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -215,9 +216,10 @@ func (s *Server) handleKeepaliveTestSite(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	timeout := s.keepaliveEng.GetSiteTimeout(id)
 	go func() {
 		defer s.endKeepaliveJob(jobKey)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		runErr := s.keepaliveEng.RunSite(ctx, id, "manual")
 		msg := "保活测试通过"

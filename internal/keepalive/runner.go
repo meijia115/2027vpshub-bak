@@ -2,8 +2,10 @@ package keepalive
 
 import (
 	"context"
+	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -50,7 +52,12 @@ type SiteConfig struct {
 	SuccessURLKeyword   string        `json:"success_url_keyword"`
 	SuccessSelector     string        `json:"success_selector"`
 	BrowseURLs          []string      `json:"browse_urls"`
+	BrowseMinSeconds    int           `json:"browse_min_seconds"`
+	BrowseMaxSeconds    int           `json:"browse_max_seconds"`
+	ScheduleMode        string        `json:"schedule_mode"` // "interval" or "cron"
 	IntervalDays        int           `json:"interval_days"`
+	IntervalJitterHours int           `json:"interval_jitter_hours"`
+	CronExpr            string        `json:"cron_expr"`
 	ConsecutiveFailures int           `json:"consecutive_failures"`
 	NextRunAt           *time.Time    `json:"next_run_at"`
 	LastRunAt           *time.Time    `json:"last_run_at"`
@@ -207,12 +214,23 @@ func WaitAndGenerateTOTP(ctx context.Context, secret string, nowFn func() time.T
 	return code, nil
 }
 
-// ExecuteKeepaliveRun performs one isolated Chromium login + gentle read-only browse for site.
+// ComputeRunTimeout calculates dynamic execution timeout to avoid killing long human-browse sessions.
+func ComputeRunTimeout(browseMaxSeconds int) time.Duration {
+	minDur := 4 * time.Minute
+	calc := time.Duration(browseMaxSeconds+180) * time.Second
+	if calc > minDur {
+		return calc
+	}
+	return minDur
+}
+
+// ExecuteKeepaliveRun performs one isolated Chromium login + human-like read-only browse for site.
 func ExecuteKeepaliveRun(ctx context.Context, paths config.Paths, site SiteConfig, logFn func(string)) (stepReached string, screenshotPath string, err error) {
 	if logFn == nil {
 		logFn = func(string) {}
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	minBrowse, maxBrowse := normalizeBrowseRange(site.BrowseMinSeconds, site.BrowseMaxSeconds)
+	runCtx, cancel := context.WithTimeout(ctx, ComputeRunTimeout(maxBrowse))
 	defer cancel()
 
 	stepReached = "launch_browser"
@@ -364,36 +382,146 @@ func ExecuteKeepaliveRun(ctx context.Context, paths config.Paths, site SiteConfi
 	}
 	logFn("登录校验通过: " + curURL)
 
-	// Fix #6: Gentle read-only browsing with HijackRequests blocking only destructive write operations
-	if len(site.BrowseURLs) > 0 {
-		stepReached = "readonly_browse"
-		router := page.HijackRequests()
-		_ = router.Add("*", "", func(h *rod.Hijack) {
-			if ShouldBlockWriteRequest(h.Request.Method(), h.Request.URL().String()) {
-				_ = h.Response.Fail(proto.NetworkErrorReasonAborted)
-				return
-			}
-			h.ContinueRequest(&proto.FetchContinueRequest{})
-		})
-		go router.Run()
-		defer func() { _ = router.Stop() }()
+	// Human-like read-only browsing with HijackRequests blocking all destructive write mutations
+	stepReached = "readonly_browse"
+	router := page.HijackRequests()
+	_ = router.Add("*", "", func(h *rod.Hijack) {
+		if ShouldBlockWriteRequest(h.Request.Method(), h.Request.URL().String()) {
+			_ = h.Response.Fail(proto.NetworkErrorReasonAborted)
+			return
+		}
+		h.ContinueRequest(&proto.FetchContinueRequest{})
+	})
+	go router.Run()
+	defer func() { _ = router.Stop() }()
 
-		for _, u := range site.BrowseURLs {
-			u = strings.TrimSpace(u)
-			if u == "" {
-				continue
-			}
-			logFn("温和只读巡检页面: " + u)
-			if navErr := page.Navigate(u); navErr == nil {
-				_ = page.WaitLoad()
-				_ = sleepWithContext(runCtx, 2*time.Second)
-				_ = page.Mouse.MoveLinear(proto.NewPoint(420, 320), 6)
-			}
+	for _, u := range site.BrowseURLs {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		logFn("打开巡检页面: " + u)
+		if navErr := page.Navigate(u); navErr == nil {
+			_ = page.WaitLoad()
+			_ = sleepWithContext(runCtx, 1200*time.Millisecond)
 		}
 	}
 
-	stepReached = "completed"
+	dwellSec := cryptoRandRangeInt(minBrowse, maxBrowse)
+	logFn(fmt.Sprintf("登录成功，开始拟人随机浏览（本次随机停留 %d 秒，配置范围 %d-%d 秒）...", dwellSec, minBrowse, maxBrowse))
+
+	actualSec, scrollCount, mouseCount, browseErr := performHumanBrowse(runCtx, page, dwellSec)
+	if browseErr != nil {
+		return stepReached, captureFailShot(stepReached), browseErr
+	}
+	summary := fmt.Sprintf("拟人浏览完成：实际停留 %d 秒，平滑滚动 %d 次，鼠标移动 %d 次", actualSec, scrollCount, mouseCount)
+	logFn(summary)
+
+	stepReached = fmt.Sprintf("completed (%ds · 滚动%d次 · 移动%d次)", actualSec, scrollCount, mouseCount)
 	return stepReached, "", nil
+}
+
+func normalizeBrowseRange(minSec, maxSec int) (int, int) {
+	if minSec <= 0 && maxSec <= 0 {
+		return 15, 45
+	}
+	if minSec < 5 {
+		minSec = 5
+	}
+	if maxSec < minSec {
+		maxSec = minSec
+	}
+	return minSec, maxSec
+}
+
+func cryptoRandRangeInt(minVal, maxVal int) int {
+	if maxVal <= minVal {
+		return minVal
+	}
+	span := int64(maxVal - minVal + 1)
+	n, err := crand.Int(crand.Reader, big.NewInt(span))
+	if err != nil {
+		return minVal
+	}
+	return minVal + int(n.Int64())
+}
+
+func performHumanBrowse(ctx context.Context, page *rod.Page, dwellSec int) (actualSec int, scrollCount int, mouseCount int, err error) {
+	start := time.Now()
+	deadline := start.Add(time.Duration(dwellSec) * time.Second)
+
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return int(time.Since(start).Seconds()), scrollCount, mouseCount, ctx.Err()
+		}
+
+		// Read current viewport and scroll position safely
+		vw, vh := 1366, 900
+		scrollY, maxScroll := 0, 800
+		if evalRes, eErr := page.Eval(`() => ({
+			y: Math.round(window.scrollY || 0),
+			maxY: Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - (window.innerHeight || 900))),
+			vw: Math.round(window.innerWidth || 1366),
+			vh: Math.round(window.innerHeight || 900)
+		})`); eErr == nil && evalRes != nil {
+			if v := evalRes.Value.Get("vw").Int(); v > 200 {
+				vw = v
+			}
+			if v := evalRes.Value.Get("vh").Int(); v > 200 {
+				vh = v
+			}
+			scrollY = evalRes.Value.Get("y").Int()
+			maxScroll = evalRes.Value.Get("maxY").Int()
+		}
+
+		// Smooth human-like reading scroll
+		if maxScroll > 80 && scrollY >= maxScroll-40 {
+			_, _ = page.Eval(`() => { window.scrollTo({ top: 0, behavior: 'smooth' }); }`)
+			scrollCount++
+		} else {
+			delta := cryptoRandRangeInt(120, 420)
+			if scrollY > 180 && cryptoRandRangeInt(1, 100) <= 20 {
+				delta = -cryptoRandRangeInt(60, 140)
+			}
+			_, _ = page.Eval(`(dy) => { window.scrollBy({ top: dy, behavior: 'smooth' }); }`, delta)
+			scrollCount++
+		}
+
+		// Multi-point segmented mouse movement inside safe viewport bounds
+		segments := cryptoRandRangeInt(2, 3)
+		for s := 0; s < segments; s++ {
+			if ctx.Err() != nil {
+				return int(time.Since(start).Seconds()), scrollCount, mouseCount, ctx.Err()
+			}
+			x := float64(cryptoRandRangeInt(60, maxInt(120, vw-60)))
+			y := float64(cryptoRandRangeInt(60, maxInt(120, vh-60)))
+			steps := cryptoRandRangeInt(5, 12)
+			_ = page.Mouse.MoveLinear(proto.NewPoint(x, y), steps)
+			mouseCount++
+			_ = sleepWithContext(ctx, time.Duration(cryptoRandRangeInt(80, 240))*time.Millisecond)
+		}
+
+		// Pause 2-6 seconds (capped by remaining dwell deadline)
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		waitDur := time.Duration(cryptoRandRangeInt(2000, 6000)) * time.Millisecond
+		if waitDur > rem {
+			waitDur = rem
+		}
+		if sErr := sleepWithContext(ctx, waitDur); sErr != nil {
+			return int(time.Since(start).Seconds()), scrollCount, mouseCount, sErr
+		}
+	}
+	return int(time.Since(start).Round(time.Second).Seconds()), scrollCount, mouseCount, nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func handlePageCaptcha(ctx context.Context, page *rod.Page, site SiteConfig, stage string, logFn func(string)) error {

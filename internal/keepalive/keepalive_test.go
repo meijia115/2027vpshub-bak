@@ -296,3 +296,106 @@ func intToPortStr(p int) string {
 	}
 	return string(b[i:])
 }
+
+func TestComputeRunTimeoutDynamic(t *testing.T) {
+	if got := ComputeRunTimeout(30); got != 4*time.Minute {
+		t.Fatalf("expected floor 4m for 30s browse, got %v", got)
+	}
+	if got := ComputeRunTimeout(600); got != 780*time.Second {
+		t.Fatalf("expected 780s timeout for 600s browse, got %v", got)
+	}
+}
+
+func TestComputeNextRunAtIntervalAndCron(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
+
+	// Zero jitter -> exact interval days
+	exactNext, err := ComputeNextRunAt(SiteConfig{
+		ScheduleMode:        "interval",
+		IntervalDays:        10,
+		IntervalJitterHours: 0,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExact := now.Add(10 * 24 * time.Hour)
+	if !exactNext.Equal(wantExact) {
+		t.Fatalf("expected exact %v, got %v", wantExact, exactNext)
+	}
+
+	// With jitter -> bounded within [base - 6h, base + 6h]
+	for i := 0; i < 10; i++ {
+		next, err := ComputeNextRunAt(SiteConfig{
+			ScheduleMode:        "interval",
+			IntervalDays:        7,
+			IntervalJitterHours: 6,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := now.Add(7 * 24 * time.Hour)
+		if next.Before(base.Add(-6*time.Hour)) || next.After(base.Add(6*time.Hour)) {
+			t.Fatalf("jittered next_run_at %v out of ±6h bounds around %v", next, base)
+		}
+	}
+
+	// Cron mode: 0 3 * * * from 12:30 UTC -> next day 03:00 UTC
+	cronNext, err := ComputeNextRunAt(SiteConfig{
+		ScheduleMode: "cron",
+		CronExpr:     "0 3 * * *",
+	}, now)
+	if err != nil {
+		t.Fatalf("cron next run failed: %v", err)
+	}
+	wantCron := time.Date(2026, 5, 11, 3, 0, 0, 0, time.UTC)
+	if !cronNext.Equal(wantCron) {
+		t.Fatalf("expected cron next run %v, got %v", wantCron, cronNext)
+	}
+
+	// Invalid cron rejected
+	if _, err := ComputeNextRunAt(SiteConfig{ScheduleMode: "cron", CronExpr: "bad"}, now); err == nil {
+		t.Fatal("expected error for invalid cron expression")
+	}
+}
+
+func TestSaveSiteValidationAndLoadV2Fields(t *testing.T) {
+	eng := newTestEngine(t)
+
+	// Invalid browse range rejected
+	if _, err := eng.SaveSite(SiteConfig{
+		Name:             "bad-range",
+		LoginURL:         "https://example.com/login",
+		Username:         "user1",
+		Password:         "secret123",
+		BrowseMinSeconds: 60,
+		BrowseMaxSeconds: 20,
+	}); err == nil {
+		t.Fatal("expected error when browse_max_seconds < browse_min_seconds")
+	}
+
+	id, err := eng.SaveSite(SiteConfig{
+		Name:                "x10",
+		Template:            "x10hosting",
+		LoginURL:            "https://x10hosting.com/login",
+		Username:            "user1",
+		Password:            "secret123",
+		BrowseMinSeconds:    20,
+		BrowseMaxSeconds:    90,
+		ScheduleMode:        "interval",
+		IntervalDays:        10,
+		IntervalJitterHours: 4,
+		Enabled:             true,
+	})
+	if err != nil {
+		t.Fatalf("SaveSite valid failed: %v", err)
+	}
+
+	sites, err := eng.ListSites()
+	if err != nil || len(sites) != 1 {
+		t.Fatalf("ListSites failed: err=%v len=%d", err, len(sites))
+	}
+	got := sites[0]
+	if got.ID != id || got.BrowseMinSeconds != 20 || got.BrowseMaxSeconds != 90 || got.ScheduleMode != "interval" || got.IntervalJitterHours != 4 {
+		t.Fatalf("unexpected persisted v2 keepalive fields: %+v", got)
+	}
+}

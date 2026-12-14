@@ -41,7 +41,9 @@ func AtomicWriteAndApply(ctx context.Context, runner Runner, spec AtomicWriteSpe
 		return fmt.Errorf("create directory %s: %w", dir, err)
 	}
 
-	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(spec.TargetPath)+".tmp-*")
+	base := filepath.Base(spec.TargetPath)
+	ext := filepath.Ext(base)
+	tmpFile, err := os.CreateTemp(dir, "."+base+".tmp-*"+ext)
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}

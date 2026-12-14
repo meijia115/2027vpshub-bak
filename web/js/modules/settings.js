@@ -2,6 +2,7 @@
   "use strict";
 
   var api = global.VpsApi;
+  var ui = global.VpsUI;
 
   async function renderSettings(container) {
     container.innerHTML =
@@ -41,8 +42,8 @@
       '    <div class="card-header"><div><h3 class="card-title">修改管理员密码</h3><div class="card-sub">使用 Argon2id 哈希存储，修改后自动踢出其他会话</div></div></div>' +
       '    <div class="card-body">' +
       '      <form id="pwd-form">' +
-      '        <div class="form-group"><label>当前密码</label><input id="pwd-current" type="password" required></div>' +
-      '        <div class="form-group"><label>新密码（至少 10 位）</label><input id="pwd-new" type="password" minlength="10" required></div>' +
+      '        <div class="form-group"><label>当前密码</label>' + ui.secretField({ id: "pwd-current", copyable: false, placeholder: "输入当前管理员密码" }) + '</div>' +
+      '        <div class="form-group"><label>新密码（至少 10 位）</label>' + ui.secretField({ id: "pwd-new", genProfile: "admin", genLabel: "生成强密码", copyable: true, placeholder: "至少 10 位安全密码", hint: "建议包含大小写字母、数字与符号；生成后请先点击「复制」保存到密码管理器。" }) + '</div>' +
       '        <button class="btn btn-primary" type="submit">更新密码</button>' +
       '      </form>' +
       '    </div>' +
@@ -65,10 +66,16 @@
 
     document.getElementById("pwd-form").addEventListener("submit", async function (e) {
       e.preventDefault();
+      var curPwd = document.getElementById("pwd-current").value;
+      var newPwd = document.getElementById("pwd-new").value;
+      if (!curPwd || newPwd.length < 10) {
+        api.toast("请填写当前密码且新密码至少 10 位", "error");
+        return;
+      }
       try {
         await api.post("/api/auth/password", {
-          current_password: document.getElementById("pwd-current").value,
-          new_password: document.getElementById("pwd-new").value
+          current_password: curPwd,
+          new_password: newPwd
         });
         api.toast("密码已更新，其他会话已注销", "success");
         document.getElementById("pwd-form").reset();
@@ -214,7 +221,7 @@
         '      <div class="form-group"><label>端口</label><input id="smtp-port" type="number" value="' + api.esc(smtp.port || 587) + '"></div>' +
         '      <div class="form-group"><label>TLS 加密方式</label><select id="smtp-tls"><option value="starttls">STARTTLS (587)</option><option value="tls">SSL/TLS (465)</option><option value="none">无加密 (25)</option></select></div>' +
         '      <div class="form-group"><label>SMTP 用户名</label><input id="smtp-user" type="text" value="' + api.esc(smtp.username || "") + '"></div>' +
-        '      <div class="form-group"><label>SMTP 密码 / 授权码' + (smtp.has_password ? '（已加密保存，留空不变）' : '') + '</label><input id="smtp-pass" type="password" placeholder="' + (smtp.has_password ? "••••••••" : "输入密码或应用专用密码") + '"></div>' +
+        '      <div class="form-group"><label>SMTP 密码 / 授权码' + (smtp.has_password ? '（已加密保存，留空不变）' : '') + '</label>' + ui.secretField({ id: "smtp-pass", copyable: false, placeholder: smtp.has_password ? "••••••••" : "输入密码或应用专用密码" }) + '</div>' +
         '      <div class="form-group"><label>发件人地址 (From)</label><input id="smtp-from" type="text" placeholder="VPS Hub <noreply@example.com>" value="' + api.esc(smtp.from || "") + '"></div>' +
         '    </div>' +
         '    <div class="form-group"><label>默认收件人 (To，多个用逗号分隔)</label><input id="smtp-to" type="text" placeholder="admin@example.com" value="' + api.esc(smtp.to || "") + '"></div>' +

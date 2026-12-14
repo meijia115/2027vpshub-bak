@@ -42,6 +42,7 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("POST /api/auth/2fa/disable", s.handle2FADisable)
 	protected.HandleFunc("GET /api/sessions", s.handleListSessions)
 	protected.HandleFunc("GET /api/system/overview", s.handleSystemOverview)
+	protected.HandleFunc("GET /api/system/interfaces", s.handleSystemInterfaces)
 	protected.HandleFunc("GET /api/settings", s.handleGetSettings)
 	protected.HandleFunc("PUT /api/settings", s.handlePutSettings)
 	protected.HandleFunc("POST /api/settings/smtp/test", s.handleTestSMTP)
@@ -74,6 +75,9 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("POST /api/sites", s.handleSitesCreate)
 	protected.HandleFunc("PUT /api/sites/{id}", s.handleSitesUpdate)
 	protected.HandleFunc("DELETE /api/sites/{id}", s.handleSitesDelete)
+	protected.HandleFunc("POST /api/sites/{id}/upload", s.handleSitesUpload)
+	protected.HandleFunc("GET /api/sites/{id}/files", s.handleSitesListFiles)
+	protected.HandleFunc("DELETE /api/sites/{id}/files", s.handleSitesDeleteFile)
 	protected.HandleFunc("POST /api/sites/migrate-panel", s.handleSitesMigratePanel)
 	protected.HandleFunc("GET /api/sites/caddyfile", s.handleCaddyfilePreview)
 	protected.HandleFunc("GET /api/certs", s.handleCertsList)
@@ -86,6 +90,7 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("PUT /api/nodes/xray", s.handleXraySave)
 	protected.HandleFunc("POST /api/nodes/xray/gen-keys", s.handleXrayGenKeys)
 	protected.HandleFunc("POST /api/nodes/xray/gen-mldsa65", s.handleXrayGenMLDSA65)
+	protected.HandleFunc("POST /api/nodes/xray/gen-vlessenc", s.handleXrayGenVLESS)
 	protected.HandleFunc("POST /api/nodes/xray/gen-uuid", s.handleXrayGenUUID)
 	protected.HandleFunc("GET /api/nodes/xray/preview", s.handleXrayPreview)
 	protected.HandleFunc("GET /api/nodes/xray/links", s.handleXrayLinks)
@@ -471,6 +476,12 @@ func (s *Server) handleSystemOverview(w http.ResponseWriter, r *http.Request) {
 		"entry_path":   s.getEntryPath(),
 		"panel_domain": panelDomain,
 		"migrated_443": migratedStr == "true" || migratedStr == "1",
+	})
+}
+
+func (s *Server) handleSystemInterfaces(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"interfaces": sys.ListNetworkInterfaces(),
 	})
 }
 

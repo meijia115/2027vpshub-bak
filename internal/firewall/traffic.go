@@ -27,19 +27,20 @@ type TrafficConfig struct {
 
 // TrafficStatus combines monthly usage counters, alert/trip timestamps, and active config.
 type TrafficStatus struct {
-	MonthKey           string        `json:"month_key"`
-	Iface              string        `json:"iface"`
-	LastBootID         string        `json:"last_boot_id"`
-	LastRawTxBytes     int64         `json:"last_raw_tx_bytes"`
-	AccumulatedTxBytes int64         `json:"accumulated_tx_bytes"`
-	AccumulatedGB      float64       `json:"accumulated_gb"`
-	LimitBytes         int64         `json:"limit_bytes"`
-	Percent            float64       `json:"percent"`
-	Warn80SentAt       *time.Time    `json:"warn80_sent_at"`
-	Warn90SentAt       *time.Time    `json:"warn90_sent_at"`
-	TrippedAt          *time.Time    `json:"tripped_at"`
-	TrippedServices    []string      `json:"tripped_services"`
-	Config             TrafficConfig `json:"config"`
+	MonthKey           string                 `json:"month_key"`
+	Iface              string                 `json:"iface"`
+	LastBootID         string                 `json:"last_boot_id"`
+	LastRawTxBytes     int64                  `json:"last_raw_tx_bytes"`
+	AccumulatedTxBytes int64                  `json:"accumulated_tx_bytes"`
+	AccumulatedGB      float64                `json:"accumulated_gb"`
+	LimitBytes         int64                  `json:"limit_bytes"`
+	Percent            float64                `json:"percent"`
+	Warn80SentAt       *time.Time             `json:"warn80_sent_at"`
+	Warn90SentAt       *time.Time             `json:"warn90_sent_at"`
+	TrippedAt          *time.Time             `json:"tripped_at"`
+	TrippedServices    []string               `json:"tripped_services"`
+	Config             TrafficConfig          `json:"config"`
+	Interfaces         []sys.NetworkInterface `json:"interfaces,omitempty"`
 }
 
 // KeepalivePauser pauses/resumes the keepalive scheduler cleanly during circuit-breaker events.

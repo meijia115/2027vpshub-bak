@@ -2,6 +2,7 @@
   "use strict";
 
   var api = global.VpsApi;
+  var ui = global.VpsUI;
   var activeSubtab = "strategy";
   var bkLogs = [];
   var statusCache = null;
@@ -141,16 +142,23 @@
       '        </div>' +
       '        <div class="form-group">' +
       '          <label>Fine-grained PAT <span id="bk-pat-badge" class="pill pill-gray">未设置</span></label>' +
-      '          <input id="bk-pat" type="password" placeholder="留空表示保持当前加密存储的 PAT" autocomplete="new-password" />' +
+      ui.secretField({ id: "bk-pat", copyable: true, placeholder: "留空表示保持当前加密存储的 PAT", hint: "需开启目标仓库 Contents: Read and write 权限" }) +
       '        </div>' +
       '        <div class="form-group">' +
       '          <label>独立备份加密口令 <span id="bk-pass-badge" class="pill pill-gray">未设置</span></label>' +
-      '          <input id="bk-pass" type="password" placeholder="用于 Argon2id 派生 AES-256-GCM 密钥，留空保持不变" autocomplete="new-password" />' +
+      ui.secretField({ id: "bk-pass", genProfile: "passphrase", genLabel: "生成高强度口令", copyable: true, placeholder: "用于 Argon2id 派生 AES-256-GCM 密钥，留空不变", hint: "请务必复制并离线妥善保存该口令！丢失口令将无法解密任何 .enc 备份归档。" }) +
       '        </div>' +
       '        <div class="grid-2">' +
       '          <div class="form-group">' +
-      '            <label>定时策略 (5 段 Cron)</label>' +
-      '            <input id="bk-cron" type="text" placeholder="0 3 * * *" />' +
+      '            <label>定时策略 (5 段 Cron · UTC)</label>' +
+      '            <input id="bk-cron" class="mono" type="text" placeholder="0 3 * * *" />' +
+      '            <div class="btn-row" style="margin-top:6px;">' +
+      '              <button type="button" class="btn btn-ghost btn-xs bk-cpreset" data-cron="0 3 * * *">每天凌晨 3 点</button>' +
+      '              <button type="button" class="btn btn-ghost btn-xs bk-cpreset" data-cron="0 3 */3 * *">每 3 天</button>' +
+      '              <button type="button" class="btn btn-ghost btn-xs bk-cpreset" data-cron="0 3 * * 0">每周日</button>' +
+      '              <button type="button" class="btn btn-ghost btn-xs" id="bk-cron-off">关闭自动备份</button>' +
+      '            </div>' +
+      '            <div class="form-hint">基于服务器 UTC 时区执行（北京时间 = UTC + 8 小时）</div>' +
       '          </div>' +
       '          <div class="form-group">' +
       '            <label>GitHub Release 保留份数</label>' +
@@ -180,6 +188,20 @@
       '</div>';
 
     document.getElementById("bk-sse-console").textContent = bkLogs.length ? bkLogs.join("\n") : "等待备份或还原执行日志...";
+
+    body.querySelectorAll(".bk-cpreset").forEach(function (b) {
+      b.addEventListener("click", function () {
+        document.getElementById("bk-cron").value = b.getAttribute("data-cron");
+        document.getElementById("bk-enabled").checked = true;
+      });
+    });
+    var offBtn = document.getElementById("bk-cron-off");
+    if (offBtn) {
+      offBtn.addEventListener("click", function () {
+        document.getElementById("bk-enabled").checked = false;
+        api.toast("已取消勾选自动定时备份（点击保存策略生效）");
+      });
+    }
 
     document.getElementById("bk-config-form").addEventListener("submit", async function (e) {
       e.preventDefault();
@@ -296,7 +318,7 @@
       '        </div>' +
       '        <div class="form-group">' +
       '          <label>备份加密口令</label>' +
-      '          <input id="bk-upload-pass" type="password" placeholder="输入打包时设置的独立加密口令" required />' +
+      ui.secretField({ id: "bk-upload-pass", copyable: false, placeholder: "输入打包时设置的独立加密口令" }) +
       '        </div>' +
       '        <button class="btn btn-primary" type="submit">第一步：解密预检 Manifest</button>' +
       '      </form>' +
@@ -400,26 +422,18 @@
   }
 
   function openGitHubInspectModal(assetId, tag) {
-    var host = document.getElementById("bk-modal-host");
-    host.innerHTML =
-      '<div class="modal-backdrop">' +
-      '  <div class="modal-card">' +
-      '    <div class="modal-header"><h3>第一步：下载并解密预检 (' + api.esc(tag) + ')</h3></div>' +
-      '    <div class="modal-body">' +
-      '      <div class="form-group">' +
-      '        <label>输入备份加密口令</label>' +
-      '        <input id="bk-gh-pass" type="password" placeholder="输入打包时设置的独立加密口令" />' +
-      '      </div>' +
-      '      <div id="bk-gh-inspect-err" class="alert alert-danger hidden"></div>' +
-      '    </div>' +
-      '    <div class="modal-footer">' +
-      '      <button id="bk-gh-cancel" class="btn btn-ghost" type="button">取消</button>' +
-      '      <button id="bk-gh-next" class="btn btn-primary" type="button">下载并预检</button>' +
-      '    </div>' +
-      '  </div>' +
-      '</div>';
+    var body =
+      '<div class="form-group">' +
+      '  <label>输入备份加密口令</label>' +
+      ui.secretField({ id: "bk-gh-pass", copyable: false, placeholder: "输入打包时设置的独立加密口令" }) +
+      '</div>' +
+      '<div id="bk-gh-inspect-err" class="alert alert-danger hidden"></div>';
+    var footer =
+      '<button id="bk-gh-cancel" class="btn btn-ghost" type="button">取消</button>' +
+      '<button id="bk-gh-next" class="btn btn-primary" type="button">下载并预检</button>';
+    ui.openModal("bk-modal-host", "第一步：下载并解密预检 (" + tag + ")", body, footer, 500);
 
-    document.getElementById("bk-gh-cancel").addEventListener("click", function () { host.innerHTML = ""; });
+    document.getElementById("bk-gh-cancel").addEventListener("click", function () { ui.closeModal("bk-modal-host"); });
     document.getElementById("bk-gh-next").addEventListener("click", async function () {
       var pass = document.getElementById("bk-gh-pass").value;
       var errEl = document.getElementById("bk-gh-inspect-err");
@@ -476,30 +490,24 @@
       return '<tr><td>' + api.esc(it.name) + '</td><td>' + formatBytes(it.size_bytes) + '</td><td><code>' + api.esc((it.sha256 || "").slice(0, 12)) + '</code></td></tr>';
     }).join("");
 
-    host.innerHTML =
-      '<div class="modal-backdrop">' +
-      '  <div class="modal-card" style="max-width:680px;">' +
-      '    <div class="modal-header"><h3>第二步：确认 Manifest 并执行安全还原</h3></div>' +
-      '    <div class="modal-body" style="max-height:70vh;overflow-y:auto;">' +
+    var body =
       crossBanner +
-      '      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px;margin-bottom:12px;background:#F8FAFC;padding:10px;border-radius:8px;">' +
-      '        <div><strong>Tag：</strong><code>' + api.esc(m.tag) + '</code></div>' +
-      '        <div><strong>源主机：</strong>' + api.esc(m.hostname) + ' (' + api.esc(m.arch) + ')</div>' +
-      '        <div><strong>本机架构：</strong>' + api.esc(ins.host_arch) + '</div>' +
-      '        <div><strong>创建时间：</strong>' + api.esc(new Date(m.created_at).toLocaleString()) + '</div>' +
-      '      </div>' +
-      '      <div class="table-wrap" style="max-height:200px;overflow-y:auto;">' +
-      '        <table><thead><tr><th>包含文件</th><th>大小</th><th>SHA-256</th></tr></thead><tbody>' + itemsRows + '</tbody></table>' +
-      '      </div>' +
+      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px;margin-bottom:12px;background:var(--bg-subtle);border:1px solid var(--border);padding:10px;border-radius:var(--radius);">' +
+      '  <div><strong>Tag：</strong><code>' + api.esc(m.tag) + '</code></div>' +
+      '  <div><strong>源主机：</strong>' + api.esc(m.hostname) + ' (' + api.esc(m.arch) + ')</div>' +
+      '  <div><strong>本机架构：</strong>' + api.esc(ins.host_arch) + '</div>' +
+      '  <div><strong>创建时间：</strong>' + api.esc(new Date(m.created_at).toLocaleString()) + '</div>' +
+      '</div>' +
+      '<div class="table-wrap" style="max-height:200px;overflow-y:auto;">' +
+      '  <table><thead><tr><th>包含文件</th><th>大小</th><th>SHA-256</th></tr></thead><tbody>' + itemsRows + '</tbody></table>' +
+      '</div>' +
       pgConfirmBox +
-      '      <div id="bk-restore-err" class="alert alert-danger hidden" style="margin-top:10px;"></div>' +
-      '    </div>' +
-      '    <div class="modal-footer">' +
-      '      <button id="bk-exec-cancel" class="btn btn-ghost" type="button">取消</button>' +
-      '      <button id="bk-exec-ok" class="btn btn-danger" type="button">先本地应急备份并执行还原</button>' +
-      '    </div>' +
-      '  </div>' +
-      '</div>';
+      '<div id="bk-restore-err" class="alert alert-danger hidden" style="margin-top:10px;"></div>';
+    var footer =
+      '<button id="bk-exec-cancel" class="btn btn-ghost" type="button">取消</button>' +
+      '<button id="bk-exec-ok" class="btn btn-danger" type="button">先本地应急备份并执行还原</button>';
+    ui.openModal("bk-modal-host", "第二步：确认 Manifest 并执行安全还原", body, footer, 700);
+    var host = document.getElementById("bk-modal-host");
 
     document.getElementById("bk-exec-cancel").addEventListener("click", function () { host.innerHTML = ""; });
     document.getElementById("bk-exec-ok").addEventListener("click", async function () {

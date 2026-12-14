@@ -56,6 +56,50 @@
     return data;
   }
 
+  function uploadFormData(apiPath, formData, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", state.entryPrefix + apiPath, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("Accept", "application/json");
+      if (state.csrfToken) {
+        xhr.setRequestHeader("X-CSRF-Token", state.csrfToken);
+      }
+      if (xhr.upload && typeof onProgress === "function") {
+        xhr.upload.onprogress = function (ev) {
+          if (ev.lengthComputable && ev.total > 0) {
+            onProgress(Math.round((ev.loaded / ev.total) * 100), ev.loaded, ev.total);
+          }
+        };
+      }
+      xhr.onload = function () {
+        var data = {};
+        if (xhr.responseText) {
+          try {
+            data = JSON.parse(xhr.responseText);
+          } catch (_) {
+            data = { error: xhr.responseText };
+          }
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+          return;
+        }
+        var err = new Error(data.error || ("HTTP " + xhr.status));
+        err.status = xhr.status;
+        err.data = data;
+        if (xhr.status === 401 && typeof global.onUnauthorized === "function") {
+          global.onUnauthorized();
+        }
+        reject(err);
+      };
+      xhr.onerror = function () {
+        reject(new Error("网络请求失败或连接中断"));
+      };
+      xhr.send(formData);
+    });
+  }
+
   function showToast(msg, kind) {
     var container = document.getElementById("toast-container");
     if (!container) return;
@@ -84,13 +128,20 @@
         modal.classList.add("hidden");
         btnOk.removeEventListener("click", onOk);
         btnCancel.removeEventListener("click", onCancel);
+        document.removeEventListener("keydown", onKey);
         resolve(result);
       }
       function onOk() { cleanup(true); }
       function onCancel() { cleanup(false); }
+      function onKey(ev) {
+        if (ev.key === "Escape") {
+          cleanup(false);
+        }
+      }
 
       btnOk.addEventListener("click", onOk);
       btnCancel.addEventListener("click", onCancel);
+      document.addEventListener("keydown", onKey);
     });
   }
 
@@ -109,6 +160,7 @@
     post: function (p, b) { return request("POST", p, b); },
     put: function (p, b) { return request("PUT", p, b); },
     del: function (p, b) { return request("DELETE", p, b); },
+    upload: uploadFormData,
     toast: showToast,
     confirm: uiConfirm,
     esc: escapeHTML

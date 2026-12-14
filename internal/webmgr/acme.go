@@ -527,7 +527,16 @@ func ensureCAAccountRegistered(ctx context.Context, store *db.Store, runner sys.
 		if email == "" {
 			return errors.New("ZeroSSL 必须提供联系邮箱地址")
 		}
-		_, _ = runACME(ctx, runner, nil, acmeBin, "--register-account", "-m", email, "--server", "zerossl")
+		publish("acme_log", "zerossl", "正在校验/注册 ZeroSSL 账户...")
+		res, err := runACME(ctx, runner, nil, acmeBin, "--register-account", "-m", email, "--server", "zerossl")
+		if err != nil {
+			detail := formatACMEErrorDetail(res, err)
+			publish("acme_log", "zerossl", "ZeroSSL 账户注册失败: "+detail)
+			return fmt.Errorf("ZeroSSL 账户注册失败: %s", detail)
+		}
+		if out := strings.TrimSpace(res.Stdout); out != "" {
+			publish("acme_log", "zerossl", out)
+		}
 	case "gts":
 		savedKid, _ := store.GetSettingOrDefault(config.SettingACMEGTSEABKid, "")
 		savedHMAC, _ := store.GetSettingOrDefault(config.SettingACMEGTSEABHMAC, "")

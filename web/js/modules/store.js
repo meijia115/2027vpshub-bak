@@ -2,6 +2,7 @@
   "use strict";
 
   var api = global.VpsApi;
+  var ui = global.VpsUI;
   var currentCategory = "all";
   var packagesCache = [];
   var updatesMap = {};
@@ -339,24 +340,11 @@
   }
 
   function showCustomModal(title, bodyHTML, footerHTML) {
-    var host = document.getElementById("store-modal-host");
-    host.innerHTML =
-      '<div class="modal-backdrop">' +
-      '  <div class="modal-card" style="max-width:680px;max-height:90vh;display:flex;flex-direction:column;">' +
-      '    <div class="modal-header" style="display:flex;justify-content:space-between;align-items:center;">' +
-      '      <h3>' + api.esc(title) + '</h3>' +
-      '      <button id="sm-close" class="btn btn-ghost btn-sm" type="button">关闭</button>' +
-      '    </div>' +
-      '    <div class="modal-body" style="overflow-y:auto;">' + bodyHTML + '</div>' +
-      (footerHTML ? '<div class="modal-footer">' + footerHTML + '</div>' : '') +
-      '  </div>' +
-      '</div>';
-    document.getElementById("sm-close").addEventListener("click", closeCustomModal);
+    ui.openModal("store-modal-host", title, bodyHTML, footerHTML || "", 680);
   }
 
   function closeCustomModal() {
-    var host = document.getElementById("store-modal-host");
-    if (host) host.innerHTML = "";
+    ui.closeModal("store-modal-host");
   }
 
   function openSwapGateModal(slug, pre) {
@@ -419,12 +407,12 @@
         '    <button id="td-gen-keys" type="button" class="btn btn-ghost btn-sm">一键随机生成 Signing / Data / Encryption 密钥</button>' +
         '  </div>' +
         '  <div class="form-grid">' +
-        '    <div class="form-group"><label>[security] signing-key</label><input id="td-sign-key" type="text" placeholder="' + (st.has_signing_key ? "已加密保存（留空保留）" : "必填") + '"></div>' +
-        '    <div class="form-group"><label>[security] data-key</label><input id="td-data-key" type="text" placeholder="' + (st.has_data_key ? "已加密保存（留空保留）" : "必填") + '"></div>' +
+        '    <div class="form-group"><label>[security] signing-key</label>' + ui.secretField({ id: "td-sign-key", genProfile: "hex64", genLabel: "生成", placeholder: st.has_signing_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
+        '    <div class="form-group"><label>[security] data-key</label>' + ui.secretField({ id: "td-data-key", genProfile: "hex64", genLabel: "生成", placeholder: st.has_data_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
         '    <div class="form-group"><label>[encryption] active-key-version</label><input id="td-enc-ver" type="text" value="' + api.esc(st.active_key_version || "v1") + '"></div>' +
-        '    <div class="form-group"><label>[encryption.keys] 当前版本密钥</label><input id="td-enc-key" type="text" placeholder="' + ((st.key_versions || []).length ? "已加密保存（留空保留）" : "必填") + '"></div>' +
+        '    <div class="form-group"><label>[encryption.keys] 当前版本密钥</label>' + ui.secretField({ id: "td-enc-key", genProfile: "hex64", genLabel: "生成", placeholder: (st.key_versions || []).length ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
         '    <div class="form-group"><label>[telegram] app-id</label><input id="td-app-id" type="number" value="' + (st.tg_app_id || "") + '"></div>' +
-        '    <div class="form-group"><label>[telegram] app-hash</label><input id="td-app-hash" type="text" placeholder="' + (st.has_tg_app_hash ? "已加密保存（留空保留）" : "必填") + '"></div>' +
+        '    <div class="form-group"><label>[telegram] app-hash</label>' + ui.secretField({ id: "td-app-hash", copyable: false, placeholder: st.has_tg_app_hash ? "已加密保存（留空保留）" : "必填" }) + '</div>' +
         '    <div class="form-group"><label>[security] allowed-users（逗号分隔）</label><input id="td-allowed" type="text" value="' + api.esc((st.allowed_users || []).join(",")) + '"></div>' +
         '    <div class="form-group"><label>[telegram] upload-threads</label><input id="td-threads" type="number" value="' + (st.upload_threads || 8) + '"></div>' +
         '  </div>' +
@@ -436,7 +424,7 @@
         '</div>' +
         '<div id="td-pane2" class="hidden">' +
         '  <div class="totp-hint">请先访问您的 Teldrive Web 完成 Telegram 扫码/手机号登录，并在设置中生成 API Token 后回填下方以挂载 Rclone WebDAV (127.0.0.1)。</div>' +
-        '  <div class="form-group"><label>Teldrive API / Session Token</label><input id="td-api-token" type="password" placeholder="' + (st.has_api_token ? "已加密保存（输入新值覆盖）" : "粘贴 API Token") + '"></div>' +
+        '  <div class="form-group"><label>Teldrive API / Session Token</label>' + ui.secretField({ id: "td-api-token", placeholder: st.has_api_token ? "已加密保存（输入新值覆盖）" : "粘贴 API Token" }) + '</div>' +
         '  <div class="form-group"><label>Rclone WebDAV 本地端口 (仅监听 127.0.0.1)</label><input id="td-rclone-port" type="number" value="' + (st.rclone_port || 18080) + '"></div>' +
         '  <button id="td-save-2" class="btn btn-primary" type="button">保存并启动 Rclone WebDAV</button>' +
         '</div>';
@@ -533,7 +521,8 @@
       var cfg = await api.get("/api/appstore/aria2");
       var body =
         '<div class="form-group"><label>RPC Secret ' + (cfg.has_secret ? '<span class="pill pill-green">已加密保存</span>' : '') + '</label>' +
-        '<input id="ar-secret" type="password" placeholder="留空保持当前 RPC 密钥不变"></div>' +
+        ui.secretField({ id: "ar-secret", genProfile: "aria2", genLabel: "生成强密钥", placeholder: "留空保持当前 RPC 密钥不变", hint: "官方安全建议：32 位仅含 [A-Za-z0-9_-] 字符，避免 Shell/URL/RPC 转义冲突" }) +
+        '</div>' +
         '<div class="form-group"><label>默认下载目录</label><input id="ar-dir" type="text" value="' + api.esc(cfg.download_dir) + '"></div>' +
         '<button id="ar-save" class="btn btn-primary" type="button">保存并重启 Aria2</button>';
       showCustomModal("Aria2 下载配置 (127.0.0.1:6800)", body, "");
@@ -559,8 +548,10 @@
       var cfg = await api.get("/api/appstore/openlist");
       var body =
         '<div class="form-group"><label>HTTP 监听端口</label><input id="ol-port" type="number" value="' + (cfg.port || 5244) + '"></div>' +
-        '<div class="form-group"><label>重置管理员密码（可选）</label><input id="ol-pwd" type="password" placeholder="留空不修改"></div>' +
-        '<div class="form-group"><label class="check-row"><input id="ol-rand" type="checkbox"> 或随机生成新管理员密码并回显</label></div>' +
+        '<div class="form-group"><label>重置管理员密码（可选）</label>' +
+        ui.secretField({ id: "ol-pwd", genProfile: "admin", genLabel: "生成强密码", placeholder: "留空不修改", hint: "官方建议：>= 10 位含大小写字母、数字与安全符号，生成后请复制保存" }) +
+        '</div>' +
+        '<div class="form-group"><label class="checkbox-row"><input id="ol-rand" type="checkbox"> 或由 OpenList 服务端随机生成新密码并回显</label></div>' +
         '<button id="ol-save" class="btn btn-primary" type="button">保存并应用</button>' +
         '<pre id="ol-out" class="terminal-box hidden" style="margin-top:12px;"></pre>';
       showCustomModal("OpenList 配置", body, "");
@@ -592,7 +583,7 @@
     var pkg = packagesCache.find(function (p) { return p.slug === slug; }) || {};
     var cur = pkg.custom_registry || {};
     var body = (slug === "php83")
-      ? '<div class="form-group"><label>自定义静态 PHP 8.3 FPM Tarball URL（留空默认从 GitHub 仓库 deps-snapshot-v1 拉取静态包，绝不使用 APT）</label><input id="reg-tar" type="text" value="' + api.esc(cur.static_tar_url || "") + '"></div>' +
+      ? '<div class="form-group"><label>自定义静态 PHP 8.3 FPM Tarball URL（留空默认从 release 快照安装纯静态 PHP 8.3 FPM，无需 APT）</label><input id="reg-tar" type="text" value="' + api.esc(cur.static_tar_url || "") + '"></div>' +
         '<div class="form-group"><label>预期 SHA-256（可选）</label><input id="reg-sha" type="text" value="' + api.esc(cur.static_sha256 || "") + '"></div>'
       : '<div class="form-group"><label>自定义快照仓库 (owner/repo，留空使用默认)</label><input id="reg-repo" type="text" value="' + api.esc(cur.custom_repo || "") + '"></div>' +
         '<div class="form-group"><label>锁定 Tag（例如 v2.0.17）</label><input id="reg-tag" type="text" value="' + api.esc(cur.custom_tag || "") + '"></div>';

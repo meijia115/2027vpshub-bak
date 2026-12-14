@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -146,6 +147,82 @@ func DetectDefaultInterface() string {
 		}
 	}
 	return ""
+}
+
+// NetworkInterface describes a host network interface for traffic monitoring and dae.
+type NetworkInterface struct {
+	Name      string `json:"name"`
+	IPv4      string `json:"ipv4,omitempty"`
+	IPv6      string `json:"ipv6,omitempty"`
+	IsDefault bool   `json:"is_default"`
+}
+
+// ListNetworkInterfaces enumerates active non-loopback, non-virtual-bridge interfaces on the host.
+func ListNetworkInterfaces() []NetworkInterface {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	def := DetectDefaultInterface()
+	return filterNetworkInterfaces(ifaces, def, func(ifi net.Interface) ([]net.Addr, error) {
+		return ifi.Addrs()
+	})
+}
+
+func filterNetworkInterfaces(ifaces []net.Interface, defaultIface string, addrsFn func(net.Interface) ([]net.Addr, error)) []NetworkInterface {
+	var out []NetworkInterface
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualNoiseIface(ifi.Name) {
+			continue
+		}
+		item := NetworkInterface{
+			Name:      ifi.Name,
+			IsDefault: defaultIface != "" && ifi.Name == defaultIface,
+		}
+		if addrsFn != nil {
+			if addrs, err := addrsFn(ifi); err == nil {
+				for _, addr := range addrs {
+					ipNet, ok := addr.(*net.IPNet)
+					if !ok || ipNet.IP == nil {
+						continue
+					}
+					ip := ipNet.IP
+					if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+						continue
+					}
+					if v4 := ip.To4(); v4 != nil && item.IPv4 == "" {
+						item.IPv4 = v4.String()
+					} else if ip.To4() == nil && item.IPv6 == "" {
+						item.IPv6 = ip.String()
+					}
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDefault != out[j].IsDefault {
+			return out[i].IsDefault
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func isVirtualNoiseIface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "lo" {
+		return true
+	}
+	for _, prefix := range []string{"docker", "veth", "br-", "virbr"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // DetectSSHPort parses /etc/ssh/sshd_config and drop-ins for the configured SSH port (defaults to 22).

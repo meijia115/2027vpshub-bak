@@ -134,3 +134,57 @@ func TestAtomicWriteAndApply_ReloadFailureRollsBack(t *testing.T) {
 		t.Fatalf("expected 2 systemctl calls (failed restart + rollback restart), got %d", reloadCalls)
 	}
 }
+
+func TestAtomicWriteAndApply_PreservesFileExtensions(t *testing.T) {
+	cases := []struct {
+		filename string
+		ext      string
+	}{
+		{filename: "config.json", ext: ".json"},
+		{filename: "config.yaml", ext: ".yaml"},
+		{filename: "config.dae", ext: ".dae"},
+		{filename: "Caddyfile", ext: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.filename, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, tc.filename)
+			var seenTmp string
+
+			runner := &mockRunner{
+				fn: func(bin string, args ...string) (CommandResult, error) {
+					if bin == "validator" && len(args) > 0 {
+						seenTmp = args[len(args)-1]
+					}
+					return CommandResult{}, nil
+				},
+			}
+
+			err := AtomicWriteAndApply(context.Background(), runner, AtomicWriteSpec{
+				TargetPath: target,
+				Content:    []byte("test-body"),
+				ValidateCmd: func(tmp string) (string, []string) {
+					return "validator", []string{"--check", tmp}
+				},
+			})
+			if err != nil {
+				t.Fatalf("AtomicWriteAndApply(%s): %v", tc.filename, err)
+			}
+			if seenTmp == "" {
+				t.Fatalf("validator was not invoked for %s", tc.filename)
+			}
+			if filepath.Dir(seenTmp) != dir {
+				t.Fatalf("expected temp file in %q, got %q", dir, seenTmp)
+			}
+			base := filepath.Base(seenTmp)
+			expectedPrefix := "." + tc.filename + ".tmp-"
+			if !strings.HasPrefix(base, expectedPrefix) {
+				t.Fatalf("expected temp filename prefix %q, got %q", expectedPrefix, base)
+			}
+			if filepath.Ext(seenTmp) != tc.ext {
+				t.Fatalf("expected extension %q, got %q (filename=%q)", tc.ext, filepath.Ext(seenTmp), base)
+			}
+		})
+	}
+}

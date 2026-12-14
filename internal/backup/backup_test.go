@@ -520,3 +520,68 @@ func TestMatchesCronAndSanitizeSecrets(t *testing.T) {
 		t.Fatalf("secrets were not redacted: %s", cleaned)
 	}
 }
+
+func TestGitHub403PATTroubleshootingMessage(t *testing.T) {
+	err := formatGitHubAPIError("创建 GitHub Release", http.StatusForbidden, []byte(`{"message":"Resource not accessible by personal access token"}`))
+	if err == nil {
+		t.Fatal("expected error for 403 PAT response")
+	}
+	msg := err.Error()
+	for _, want := range []string{"HTTP 403", "Repository access", "Contents", "Read and write"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected 403 error message to contain %q, got: %s", want, msg)
+		}
+	}
+}
+
+func TestGitHubEmptyRepoAutoInitAndRetry(t *testing.T) {
+	var initialized bool
+	var putContent string
+	releaseAttempts := 0
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/meijia115/empty-repo/releases" && r.Method == http.MethodPost:
+			releaseAttempts++
+			if !initialized {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"message":"Validation Failed","errors":[{"message":"Repository is empty"}]}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         int64(77),
+				"upload_url": srv.URL + "/upload/77{?name}",
+			})
+		case r.URL.Path == "/repos/meijia115/empty-repo/contents/BACKUPS.md" && r.Method == http.MethodPut:
+			var req struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			raw, _ := base64.StdEncoding.DecodeString(req.Content)
+			putContent = string(raw)
+			initialized = true
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"content":{"sha":"initsha"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := srv.Client()
+	relID, uploadURL, err := createGitHubRelease(context.Background(), client, srv.URL, "meijia115/empty-repo", "pat-tok", "backup-20261214", "body")
+	if err != nil {
+		t.Fatalf("createGitHubRelease on empty repo failed: %v", err)
+	}
+	if !initialized || releaseAttempts != 2 {
+		t.Fatalf("expected empty repo auto-init + retry (initialized=%v attempts=%d)", initialized, releaseAttempts)
+	}
+	if relID != 77 || uploadURL != srv.URL+"/upload/77" {
+		t.Fatalf("unexpected release result: id=%d uploadURL=%q", relID, uploadURL)
+	}
+	if !strings.Contains(putContent, "VPS Hub Encrypted Backups Ledger") {
+		t.Fatalf("unexpected BACKUPS.md init content: %q", putContent)
+	}
+}
