@@ -1,0 +1,491 @@
+package backup
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/meijia115/2027vpshub/internal/config"
+	"github.com/meijia115/2027vpshub/internal/crypto"
+	"github.com/meijia115/2027vpshub/internal/db"
+	"github.com/meijia115/2027vpshub/internal/sys"
+)
+
+type mockRunner struct{}
+
+func (mockRunner) Run(_ context.Context, _ string, _ ...string) (sys.CommandResult, error) {
+	return sys.CommandResult{}, nil
+}
+
+func (mockRunner) RunWithStdin(_ context.Context, _ string, _ string, _ ...string) (sys.CommandResult, error) {
+	return sys.CommandResult{}, nil
+}
+
+func setupTestEnv(t *testing.T) (*db.Store, config.Paths) {
+	t.Helper()
+	root := t.TempDir()
+	paths := config.Paths{
+		BaseDir:            filepath.Join(root, "etc/vps-hub"),
+		MasterKeyPath:      filepath.Join(root, "etc/vps-hub/master.key"),
+		DBPath:             filepath.Join(root, "etc/vps-hub/vps-hub.db"),
+		PanelCertPath:      filepath.Join(root, "etc/vps-hub/panel.crt"),
+		PanelKeyPath:       filepath.Join(root, "etc/vps-hub/panel.key"),
+		CertsDir:           filepath.Join(root, "etc/vps-hub/certs"),
+		CaddyfilePath:      filepath.Join(root, "etc/caddy/Caddyfile"),
+		XrayConfigPath:     filepath.Join(root, "usr/local/etc/xray/config.json"),
+		HysteriaConfigPath: filepath.Join(root, "etc/hysteria/config.yaml"),
+		DaeConfigPath:      filepath.Join(root, "usr/local/etc/dae/config.dae"),
+		DaeGeoIPPath:       filepath.Join(root, "usr/local/share/dae/geoip.dat"),
+		TeldriveConfigPath: filepath.Join(root, "opt/teldrive/config.toml"),
+		RcloneConfigPath:   filepath.Join(root, "etc/vps-hub/rclone.conf"),
+		Aria2ConfigPath:    filepath.Join(root, "etc/vps-hub/aria2.conf"),
+		OpenListDataDir:    filepath.Join(root, "opt/openlist/data"),
+		KeepaliveShotsDir:  filepath.Join(root, "var/lib/vps-hub/keepalive-shots"),
+	}
+	_ = os.MkdirAll(paths.BaseDir, 0700)
+	_ = os.MkdirAll(filepath.Dir(paths.CaddyfilePath), 0755)
+	_ = os.MkdirAll(filepath.Join(paths.CertsDir, "example.com"), 0750)
+	_ = os.WriteFile(paths.CaddyfilePath, []byte("{\n  auto_https disable_certs\n}\n"), 0644)
+	_ = os.WriteFile(filepath.Join(paths.CertsDir, "example.com/fullchain.pem"), []byte("CERT-DATA"), 0644)
+	_ = os.WriteFile(filepath.Join(paths.CertsDir, "example.com/privkey.pem"), []byte("KEY-DATA"), 0640)
+
+	key, err := crypto.LoadOrCreateMasterKey(paths.MasterKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(paths.DBPath, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store, paths
+}
+
+func startMockSMTP(t *testing.T) (host string, port int, collected func() []string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var mu sync.Mutex
+	var mails []string
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				writeLine := func(s string) {
+					_, _ = w.WriteString(s + "\r\n")
+					_ = w.Flush()
+				}
+				writeLine("220 localhost ESMTP Mock")
+				inData := false
+				var body strings.Builder
+				for {
+					line, rErr := r.ReadString('\n')
+					if rErr != nil {
+						return
+					}
+					trimmed := strings.TrimRight(line, "\r\n")
+					if inData {
+						if trimmed == "." {
+							inData = false
+							mu.Lock()
+							mails = append(mails, body.String())
+							mu.Unlock()
+							body.Reset()
+							writeLine("250 2.0.0 Ok")
+						} else {
+							body.WriteString(line)
+						}
+						continue
+					}
+					upper := strings.ToUpper(trimmed)
+					switch {
+					case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+						writeLine("250-localhost")
+						writeLine("250 SIZE 10485760")
+					case strings.HasPrefix(upper, "MAIL FROM"):
+						writeLine("250 2.1.0 Ok")
+					case strings.HasPrefix(upper, "RCPT TO"):
+						writeLine("250 2.1.5 Ok")
+					case upper == "DATA":
+						inData = true
+						writeLine("354 End data with <CR><LF>.<CR><LF>")
+					case upper == "QUIT":
+						writeLine("221 2.0.0 Bye")
+						return
+					default:
+						writeLine("250 Ok")
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	return tcpAddr.IP.String(), tcpAddr.Port, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(mails))
+		copy(out, mails)
+		return out
+	}
+}
+
+func TestSnapshotSQLiteEncryptDecryptAndExecuteRestore(t *testing.T) {
+	store, paths := setupTestEnv(t)
+	if err := store.SetSetting("site_note", "hello-vacuum", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify VACUUM INTO works independently
+	snapFile := filepath.Join(t.TempDir(), "snap.db")
+	if err := SnapshotSQLite(store, snapFile); err != nil {
+		t.Fatalf("SnapshotSQLite failed: %v", err)
+	}
+	masterKey, _ := crypto.LoadOrCreateMasterKey(paths.MasterKeyPath)
+	snapStore, err := db.Open(snapFile, masterKey)
+	if err != nil {
+		t.Fatalf("reopen VACUUM INTO db failed: %v", err)
+	}
+	val, _ := snapStore.GetSettingOrDefault("site_note", "")
+	_ = snapStore.Close()
+	if val != "hello-vacuum" {
+		t.Fatalf("expected hello-vacuum from snapshot DB, got %q", val)
+	}
+
+	pass := "CorrectHorseBatteryStaple!99"
+	res, err := BuildEncryptedBackup(context.Background(), paths, store, mockRunner{}, "backup-test-1", "v1.0.0", pass, nil)
+	if err != nil {
+		t.Fatalf("BuildEncryptedBackup failed: %v", err)
+	}
+	if !bytes.HasPrefix(res.EncryptedBytes, []byte(ArchiveMagic)) {
+		t.Fatalf("archive missing VPSHUB1 magic prefix")
+	}
+	if res.Manifest.HasTeldrive || res.Manifest.HasPGDump {
+		t.Fatalf("expected dynamic detection to skip unconfigured Teldrive/PG")
+	}
+
+	// Wrong passphrase rejection
+	if _, err := InspectArchive(res.EncryptedBytes, "WrongPassphrase"); err == nil {
+		t.Fatalf("expected InspectArchive to fail with wrong passphrase")
+	}
+
+	// Correct passphrase inspect
+	ins, err := InspectArchive(res.EncryptedBytes, pass)
+	if err != nil {
+		t.Fatalf("InspectArchive failed: %v", err)
+	}
+	if ins.CrossArch {
+		t.Fatalf("same host arch should not report cross_arch")
+	}
+
+	// Mutate local Caddyfile then execute restore and confirm restoration + emergency snapshot
+	_ = os.WriteFile(paths.CaddyfilePath, []byte("MUTATED\n"), 0644)
+	if _, err := ExecuteRestore(context.Background(), paths, mockRunner{}, res.EncryptedBytes, pass, RestoreOptions{RestorePG: false}, nil); err != nil {
+		t.Fatalf("ExecuteRestore failed: %v", err)
+	}
+	restoredCaddy, _ := os.ReadFile(paths.CaddyfilePath)
+	if !strings.Contains(string(restoredCaddy), "auto_https disable_certs") {
+		t.Fatalf("expected Caddyfile restored, got %q", string(restoredCaddy))
+	}
+}
+
+func TestInspectArchiveCrossArchWarning(t *testing.T) {
+	otherArch := "arm64"
+	if runtime.GOARCH == "arm64" {
+		otherArch = "amd64"
+	}
+	m := Manifest{
+		FormatVersion: "1",
+		Tag:           "backup-cross",
+		Hostname:      "oracle-arm",
+		Arch:          otherArch,
+		CreatedAt:     time.Now().UTC(),
+		HasPGDump:     true,
+		PGVersion:     "16.4",
+	}
+	mRaw, _ := json.Marshal(m)
+
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	_ = tw.WriteHeader(&tar.Header{Name: "manifest.json", Size: int64(len(mRaw)), Mode: 0644})
+	_, _ = tw.Write(mRaw)
+	_ = tw.Close()
+	_ = gzw.Close()
+
+	enc, err := EncryptArchive("my-pass", buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, err := InspectArchive(enc, "my-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ins.CrossArch {
+		t.Fatalf("expected CrossArch=true when source=%s host=%s", otherArch, runtime.GOARCH)
+	}
+	if !strings.Contains(ins.CrossArchWarning, otherArch) || !strings.Contains(ins.CrossArchWarning, runtime.GOARCH) {
+		t.Fatalf("CrossArchWarning missing architectures: %s", ins.CrossArchWarning)
+	}
+	if !ins.HasPGDump || ins.PGVersion != "16.4" {
+		t.Fatalf("expected PG metadata preserved in inspect result")
+	}
+}
+
+type fakeGHRelease struct {
+	ID          int64     `json:"id"`
+	TagName     string    `json:"tag_name"`
+	Name        string    `json:"name"`
+	Body        string    `json:"body"`
+	PublishedAt time.Time `json:"published_at"`
+	UploadURL   string    `json:"upload_url"`
+	Assets      []struct {
+		ID                 int64  `json:"id"`
+		Name               string `json:"name"`
+		Size               int64  `json:"size"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func TestGitHubBackupRetentionBackupsMDAndEmail(t *testing.T) {
+	store, paths := setupTestEnv(t)
+
+	smtpHost, smtpPort, getMails := startMockSMTP(t)
+	_ = store.SetSetting(config.SettingSMTPEnabled, "true", false)
+	_ = store.SetSetting(config.SettingSMTPHost, smtpHost, false)
+	_ = store.SetSetting(config.SettingSMTPPort, fmt.Sprintf("%d", smtpPort), false)
+	_ = store.SetSetting(config.SettingSMTPFrom, "vpshub@example.com", false)
+	_ = store.SetSetting(config.SettingSMTPTo, "admin@example.com", false)
+	_ = store.SetSetting(config.SettingSMTPTLSMode, "none", false)
+
+	patSecret := "ghp_super_secret_pat_12345"
+	passSecret := "UltraSecretBackupPass#99"
+	if err := SaveBackupConfig(store, BackupConfig{
+		Enabled:    true,
+		Repo:       "meijia115/private-backups",
+		PAT:        patSecret,
+		Passphrase: passSecret,
+		CronExpr:   "0 3 * * *",
+		KeepCount:  2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var nextID int64 = 100
+	releases := []fakeGHRelease{
+		{
+			ID: 1, TagName: "backup-20260101-000001", Name: "old-1", Body: "Host=old | Arch=amd64",
+			PublishedAt: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC),
+		},
+		{
+			ID: 2, TagName: "backup-20260102-000001", Name: "old-2", Body: "Host=old | Arch=amd64",
+			PublishedAt: time.Date(2026, 1, 2, 0, 0, 1, 0, time.UTC),
+		},
+	}
+	assetsData := map[int64][]byte{}
+	deletedReleases := []string{}
+	var latestBackupsMD string
+	failNextUpload := false
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+patSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+
+		p := r.URL.Path
+		switch {
+		case p == "/repos/meijia115/private-backups/releases" && r.Method == http.MethodPost:
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			nextID++
+			id := nextID
+			tag, _ := req["tag_name"].(string)
+			body, _ := req["body"].(string)
+			rel := fakeGHRelease{
+				ID:          id,
+				TagName:     tag,
+				Name:        fmt.Sprint(req["name"]),
+				Body:        body,
+				PublishedAt: time.Now().UTC(),
+				UploadURL:   fmt.Sprintf("%s/upload/%d{?name}", srv.URL, id),
+			}
+			releases = append([]fakeGHRelease{rel}, releases...)
+			_ = json.NewEncoder(w).Encode(rel)
+
+		case strings.HasPrefix(p, "/upload/") && r.Method == http.MethodPost:
+			if failNextUpload {
+				http.Error(w, "simulated upload outage with secret "+patSecret, http.StatusInternalServerError)
+				return
+			}
+			var relID int64
+			_, _ = fmt.Sscanf(p, "/upload/%d", &relID)
+			raw, _ := io.ReadAll(r.Body)
+			nextID++
+			assetID := nextID
+			assetsData[assetID] = raw
+			name := r.URL.Query().Get("name")
+			for i := range releases {
+				if releases[i].ID == relID {
+					releases[i].Assets = append(releases[i].Assets, struct {
+						ID                 int64  `json:"id"`
+						Name               string `json:"name"`
+						Size               int64  `json:"size"`
+						BrowserDownloadURL string `json:"browser_download_url"`
+					}{ID: assetID, Name: name, Size: int64(len(raw))})
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+
+		case p == "/repos/meijia115/private-backups/releases" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(releases)
+
+		case strings.HasPrefix(p, "/repos/meijia115/private-backups/releases/assets/") && r.Method == http.MethodGet:
+			var aid int64
+			_, _ = fmt.Sscanf(p, "/repos/meijia115/private-backups/releases/assets/%d", &aid)
+			b, ok := assetsData[aid]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(b)
+
+		case strings.HasPrefix(p, "/repos/meijia115/private-backups/releases/") && r.Method == http.MethodDelete:
+			var relID int64
+			_, _ = fmt.Sscanf(p, "/repos/meijia115/private-backups/releases/%d", &relID)
+			kept := releases[:0]
+			for _, rel := range releases {
+				if rel.ID == relID {
+					deletedReleases = append(deletedReleases, rel.TagName)
+					continue
+				}
+				kept = append(kept, rel)
+			}
+			releases = kept
+			w.WriteHeader(http.StatusNoContent)
+
+		case strings.HasPrefix(p, "/repos/meijia115/private-backups/git/refs/tags/") && r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+
+		case p == "/repos/meijia115/private-backups/contents/BACKUPS.md" && r.Method == http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+
+		case p == "/repos/meijia115/private-backups/contents/BACKUPS.md" && r.Method == http.MethodPut:
+			var req struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			decoded, _ := base64.StdEncoding.DecodeString(req.Content)
+			latestBackupsMD = string(decoded)
+			_, _ = w.Write([]byte(`{"content":{"sha":"newsha"}}`))
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Success run + pruning + BACKUPS.md + SMTP success email
+	rec, err := RunBackup(context.Background(), paths, store, mockRunner{}, nil, srv.URL, "manual", "v1.0.0")
+	if err != nil {
+		t.Fatalf("RunBackup failed: %v", err)
+	}
+	if rec.Status != "success" || rec.SizeBytes <= 0 || rec.SHA256 == "" {
+		t.Fatalf("unexpected backup record: %+v", rec)
+	}
+	if len(deletedReleases) != 1 || deletedReleases[0] != "backup-20260101-000001" {
+		t.Fatalf("expected oldest release pruned (KeepCount=2), deleted=%v", deletedReleases)
+	}
+	if !strings.Contains(latestBackupsMD, rec.Tag) {
+		t.Fatalf("BACKUPS.md missing tag %s", rec.Tag)
+	}
+	if strings.Contains(latestBackupsMD, patSecret) || strings.Contains(latestBackupsMD, passSecret) {
+		t.Fatalf("BACKUPS.md leaked secret credentials!")
+	}
+
+	// List & download from mock GitHub and inspect decrypted archive
+	listed, err := ListGitHubBackups(context.Background(), store, srv.URL)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("expected 2 remaining GitHub releases, got %d (err=%v)", len(listed), err)
+	}
+	dlBytes, err := DownloadGitHubBackupAsset(context.Background(), store, srv.URL, listed[0].AssetID)
+	if err != nil {
+		t.Fatalf("DownloadGitHubBackupAsset failed: %v", err)
+	}
+	if _, err := InspectArchive(dlBytes, passSecret); err != nil {
+		t.Fatalf("downloaded release archive decrypt failed: %v", err)
+	}
+
+	// 2. Failure run + secret sanitization + SMTP failure email
+	mu.Lock()
+	failNextUpload = true
+	mu.Unlock()
+	_, fErr := RunBackup(context.Background(), paths, store, mockRunner{}, nil, srv.URL, "cron", "v1.0.0")
+	if fErr == nil {
+		t.Fatalf("expected simulated upload failure")
+	}
+	if strings.Contains(fErr.Error(), patSecret) {
+		t.Fatalf("error log leaked PAT: %s", fErr.Error())
+	}
+
+	mails := getMails()
+	if len(mails) != 2 {
+		t.Fatalf("expected 2 SMTP emails (1 success + 1 failure), got %d", len(mails))
+	}
+	if !strings.Contains(mails[0], rec.SHA256) {
+		t.Fatalf("success email missing archive SHA-256")
+	}
+	if !strings.Contains(mails[1], "github_upload") || strings.Contains(mails[1], patSecret) {
+		t.Fatalf("failure email missing stage or leaked PAT")
+	}
+}
+
+func TestMatchesCronAndSanitizeSecrets(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 3, 0, 0, 0, time.UTC)
+	if !MatchesCron("0 3 * * *", ts) {
+		t.Fatalf("expected 0 3 * * * to match 03:00")
+	}
+	if MatchesCron("15 3 * * *", ts) {
+		t.Fatalf("expected 15 3 * * * not to match 03:00")
+	}
+	if !MatchesCron("*/5 * * * *", ts) {
+		t.Fatalf("expected */5 * * * * to match minute 0")
+	}
+
+	cleaned := SanitizeSecrets("upload error with tok=abc123 and pw=xyz!", "abc123", "xyz!")
+	if strings.Contains(cleaned, "abc123") || strings.Contains(cleaned, "xyz!") {
+		t.Fatalf("secrets were not redacted: %s", cleaned)
+	}
+}

@@ -1,18 +1,22 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
+	"github.com/meijia115/2027vpshub/internal/backup"
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/crypto"
 	"github.com/meijia115/2027vpshub/internal/db"
 	"github.com/meijia115/2027vpshub/internal/firewall"
 	"github.com/meijia115/2027vpshub/internal/sys"
+	"golang.org/x/term"
 )
 
 // InfoPayload is printed in text or JSON by `vps-hub info`.
@@ -264,8 +268,8 @@ func RunFirewallReset(ctx context.Context, paths config.Paths) error {
 	return nil
 }
 
-// RunRestore verifies a local backup archive path for offline restore.
-func RunRestore(_ config.Paths, filePath string) error {
+// RunRestore decrypts a local .enc backup archive, inspects manifest metadata, and performs offline host restore.
+func RunRestore(ctx context.Context, paths config.Paths, filePath, passphrase string, restorePG, autoYes bool) error {
 	if filePath == "" {
 		return errors.New("missing --file <backup.enc> argument")
 	}
@@ -276,5 +280,73 @@ func RunRestore(_ config.Paths, filePath string) error {
 	if info.IsDir() {
 		return fmt.Errorf("%s is a directory, expected .enc archive file", filePath)
 	}
-	return fmt.Errorf("backup archive %s verified (%d bytes); full Argon2id decryption & restore engine will be enabled in Phase 6", filePath, info.Size())
+	encBytes, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("read backup file %s: %w", filePath, err)
+	}
+
+	if passphrase == "" {
+		if term.IsTerminal(int(os.Stdin.Fd())) {
+			fmt.Print("请输入备份加密口令: ")
+			rawPass, err := term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Println()
+			if err != nil {
+				return fmt.Errorf("read passphrase: %w", err)
+			}
+			passphrase = string(rawPass)
+		} else {
+			reader := bufio.NewReader(os.Stdin)
+			line, err := reader.ReadString('\n')
+			if err != nil && len(line) == 0 {
+				return fmt.Errorf("read passphrase from stdin: %w", err)
+			}
+			passphrase = strings.TrimRight(line, "\r\n")
+		}
+	}
+	if passphrase == "" {
+		return errors.New("备份加密口令不能为空")
+	}
+
+	inspect, err := backup.InspectArchive(encBytes, passphrase)
+	if err != nil {
+		return fmt.Errorf("解密预检失败: %w", err)
+	}
+
+	fmt.Println("=== 备份归档预检摘要 ===")
+	fmt.Printf("Tag:      %s\n", inspect.Manifest.Tag)
+	fmt.Printf("创建时间: %s\n", inspect.Manifest.CreatedAt.Format("2006-01-02 15:04:05 UTC"))
+	fmt.Printf("源主机:   %s (%s)\n", inspect.Manifest.Hostname, inspect.Manifest.Arch)
+	fmt.Printf("当前架构: %s\n", inspect.HostArch)
+	fmt.Printf("文件项数: %d\n", len(inspect.Manifest.Items))
+	if inspect.CrossArch {
+		fmt.Printf("[注意] %s\n", inspect.CrossArchWarning)
+	}
+	if inspect.HasPGDump {
+		if restorePG {
+			fmt.Printf("[高危确认] 将同时执行 pg_restore --clean --if-exists 恢复外部 PostgreSQL (%s)\n", inspect.PGVersion)
+		} else {
+			fmt.Printf("[提示] 备份包含 PostgreSQL (%s) 快照；默认仅恢复连接配置，如需覆写远程库请追加 --restore-pg\n", inspect.PGVersion)
+		}
+	}
+
+	if !autoYes {
+		fmt.Print("确认执行离线还原？本操作会先将当前宿主机关键配置备份至应急目录 [y/N]: ")
+		reader := bufio.NewReader(os.Stdin)
+		ans, _ := reader.ReadString('\n')
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans != "y" && ans != "yes" {
+			return errors.New("用户取消还原")
+		}
+	}
+
+	if _, err := backup.ExecuteRestore(ctx, paths, sys.ExecRunner{}, encBytes, passphrase, backup.RestoreOptions{
+		RestorePG: restorePG,
+	}, func(msg string) {
+		fmt.Println("  -> " + msg)
+	}); err != nil {
+		return fmt.Errorf("执行还原失败: %w", err)
+	}
+
+	fmt.Println("离线还原完成。可运行 `vps-hub info` 查看当前面板入口与服务状态。")
+	return nil
 }

@@ -100,4 +100,11 @@ const (
 	SettingTrafficLimitGB      = "traffic_limit_gb"
 	SettingTrafficResetDay     = "traffic_reset_day"
 	SettingTrafficAutoShutdown = "traffic_auto_shutdown"
+
+	SettingBackupEnabled   = "backup_enabled"
+	SettingBackupRepo      = "backup_repo"
+	SettingBackupPAT       = "backup_pat_enc"
+	SettingBackupPass      = "backup_passphrase_enc"
+	SettingBackupCron      = "backup_cron"
+	SettingBackupKeepCount = "backup_keep_count"
 )

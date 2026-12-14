@@ -75,10 +75,13 @@ func run(args []string) error {
 	case "restore":
 		fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 		filePath := fs.String("file", "", "path to encrypted .enc backup archive")
+		passphrase := fs.String("passphrase", "", "backup encryption passphrase (prompted securely if empty)")
+		restorePG := fs.Bool("restore-pg", false, "also run pg_restore --clean --if-exists on external PostgreSQL")
+		autoYes := fs.Bool("yes", false, "skip interactive confirmation prompt")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return cli.RunRestore(paths, *filePath)
+		return cli.RunRestore(ctx, paths, *filePath, *passphrase, *restorePG, *autoYes)
 	case "version", "--version", "-v":
 		fmt.Printf("vps-hub %s (commit=%s, built=%s)\n", version, commit, buildDate)
 		return nil

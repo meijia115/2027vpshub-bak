@@ -124,6 +124,16 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("GET /api/keepalive/logs", s.handleKeepaliveLogs)
 	protected.HandleFunc("GET /api/keepalive/logs/{id}/screenshot", s.handleKeepaliveScreenshot)
 
+	// Phase 6: Encrypted GitHub Release Backup & Restore
+	protected.HandleFunc("GET /api/backup/status", s.handleBackupStatus)
+	protected.HandleFunc("PUT /api/backup/config", s.handleBackupSaveConfig)
+	protected.HandleFunc("POST /api/backup/run", s.handleBackupRun)
+	protected.HandleFunc("GET /api/backup/github-releases", s.handleBackupGitHubReleases)
+	protected.HandleFunc("POST /api/backup/inspect-github", s.handleBackupInspectGitHub)
+	protected.HandleFunc("POST /api/backup/restore-github", s.handleBackupRestoreGitHub)
+	protected.HandleFunc("POST /api/backup/inspect-upload", s.handleBackupInspectUpload)
+	protected.HandleFunc("POST /api/backup/restore-upload", s.handleBackupRestoreUpload)
+
 	mux.Handle("/api/", auth.RequireAuth(s.authMgr, auth.RequireCSRF(protected)))
 
 	return auth.SecurityHeaders(

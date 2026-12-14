@@ -12,6 +12,7 @@ import (
 
 	"github.com/meijia115/2027vpshub/internal/appstore"
 	"github.com/meijia115/2027vpshub/internal/auth"
+	"github.com/meijia115/2027vpshub/internal/backup"
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/db"
 	"github.com/meijia115/2027vpshub/internal/firewall"
@@ -46,6 +47,8 @@ type Server struct {
 	certJobs       map[string]bool
 	kaJobsMu       sync.Mutex
 	kaJobs         map[string]bool
+	backupMu       sync.Mutex
+	backupRunning  bool
 	manifestMu     sync.RWMutex
 	cachedManifest *appstore.DepsManifest
 }
@@ -84,6 +87,22 @@ func (s *Server) endKeepaliveJob(key string) {
 	s.kaJobsMu.Lock()
 	delete(s.kaJobs, key)
 	s.kaJobsMu.Unlock()
+}
+
+func (s *Server) tryBeginBackupJob() bool {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	if s.backupRunning {
+		return false
+	}
+	s.backupRunning = true
+	return true
+}
+
+func (s *Server) endBackupJob() {
+	s.backupMu.Lock()
+	s.backupRunning = false
+	s.backupMu.Unlock()
 }
 
 func (s *Server) tryBeginCertJob(key string) bool {
@@ -182,6 +201,7 @@ func (s *Server) Run(ctx context.Context) error {
 	nodemgr.StartDaeProbeScheduler(ctx, s.store)
 	firewall.StartTrafficMonitor(ctx, s.store, s.runner, s.keepaliveEng)
 	s.keepaliveEng.StartScheduler(ctx)
+	backup.StartBackupScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish, s.buildInfo.Version)
 
 	errCh := make(chan error, 1)
 	go func() {

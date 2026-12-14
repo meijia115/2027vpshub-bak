@@ -129,6 +129,16 @@
           window.dispatchEvent(new CustomEvent("vpshub:keepalive_done", { detail: JSON.parse(ev.data) }));
         } catch (_) {}
       });
+      eventSource.addEventListener("backup_log", function (ev) {
+        try {
+          window.dispatchEvent(new CustomEvent("vpshub:backup_log", { detail: JSON.parse(ev.data) }));
+        } catch (_) {}
+      });
+      eventSource.addEventListener("backup_done", function (ev) {
+        try {
+          window.dispatchEvent(new CustomEvent("vpshub:backup_done", { detail: JSON.parse(ev.data) }));
+        } catch (_) {}
+      });
     } catch (_) {}
   }
 
