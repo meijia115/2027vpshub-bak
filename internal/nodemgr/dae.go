@@ -65,7 +65,7 @@ func GetDaeConfig(store *db.Store) (DaeConfigView, error) {
 		geoSynced, lastProbe                                   sql.NullTime
 	)
 	err := store.DB().QueryRow(`
-		SELECT enabled, wan_interface, tproxy_port_protect, auto_config_kernel_parameter,
+		SELECT enabled, wan_interface, tproxy_port_protect, auto_config_kernel_param,
 		       allow_insecure, dns_upstream, geoip_last_synced_at, group_policy,
 		       check_interval, check_tolerance, extra_direct_rules, extra_proxy_rules,
 		       probe_alert_enabled, last_probe_ok, last_probe_at
@@ -141,7 +141,7 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 
 	_, err := store.DB().Exec(`
 		INSERT INTO dae_config (
-			id, enabled, wan_interface, tproxy_port_protect, auto_config_kernel_parameter,
+			id, enabled, wan_interface, tproxy_port_protect, auto_config_kernel_param,
 			allow_insecure, dns_upstream, group_policy, check_interval, check_tolerance,
 			extra_direct_rules, extra_proxy_rules, probe_alert_enabled, updated_at
 		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -149,7 +149,7 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 			enabled = excluded.enabled,
 			wan_interface = excluded.wan_interface,
 			tproxy_port_protect = excluded.tproxy_port_protect,
-			auto_config_kernel_parameter = excluded.auto_config_kernel_parameter,
+			auto_config_kernel_param = excluded.auto_config_kernel_param,
 			allow_insecure = excluded.allow_insecure,
 			dns_upstream = excluded.dns_upstream,
 			group_policy = excluded.group_policy,
@@ -275,14 +275,14 @@ func ApplyGCPPreset(store *db.Store, geoipPath string) error {
 	}
 	_, err := store.DB().Exec(`
 		INSERT INTO dae_config (
-			id, wan_interface, tproxy_port_protect, auto_config_kernel_parameter,
+			id, wan_interface, tproxy_port_protect, auto_config_kernel_param,
 			allow_insecure, dns_upstream, group_policy, check_interval, check_tolerance,
 			probe_alert_enabled, updated_at
 		) VALUES (1, 'auto', 1, 1, 0, 'tcp+udp://dns.google:53', 'min_moving_avg', '30s', '50ms', 1, CURRENT_TIMESTAMP)
 		ON CONFLICT(id) DO UPDATE SET
 			wan_interface = 'auto',
 			tproxy_port_protect = 1,
-			auto_config_kernel_parameter = 1,
+			auto_config_kernel_param = 1,
 			allow_insecure = 0,
 			dns_upstream = 'tcp+udp://dns.google:53',
 			group_policy = 'min_moving_avg',
