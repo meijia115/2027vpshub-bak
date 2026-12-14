@@ -114,6 +114,7 @@ jobs:
             local slug="$1"
             local repo="$2"
             local pinned_tag="$3"
+            local policy_override="${4:-}"
             local mode="latest"
             local rel_json
 
@@ -139,6 +140,10 @@ jobs:
                   rel_json=$(api_get "https://api.github.com/repos/${repo}/releases?per_page=20" | jq '[.[] | select(.prerelease == false and (.tag_name | startswith("app/")))] | .[0]')
                 fi
               fi
+            fi
+
+            if [[ -n "$policy_override" ]]; then
+              mode="$policy_override"
             fi
 
             local tag_name
@@ -266,9 +271,9 @@ jobs:
           sync_dual_arch_package "openlist" "OpenListTeam/OpenList" ""
           sync_acme_tarball
 
-          # 2 pinned packages
-          sync_dual_arch_package "teldrive" "tgdrive/teldrive" "v2.0.17"
-          sync_dual_arch_package "rclone" "tgdrive/rclone" "v1.68.3"
+          # 2 pinned packages (teldrive pinned to 2.0.17; rclone freezes tgdrive/rclone latest paired release)
+          sync_dual_arch_package "teldrive" "tgdrive/teldrive" "2.0.17" "pinned"
+          sync_dual_arch_package "rclone" "tgdrive/rclone" "" "pinned"
 
           # Generate unified deps-manifest.json and clean SHA256SUMS (no snapshots/ prefix)
           jq -n --arg tag "$SNAPSHOT_TAG" --arg ts "$SYNC_TIME" --argjson pkgs "$MANIFEST_ITEMS" '{

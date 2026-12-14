@@ -219,6 +219,9 @@ func (in *Installer) installFromRegistry(ctx context.Context, spec PackageCatalo
 			repo = override.CustomRepo
 		}
 		tag := spec.PinnedVersion
+		if tag == "" || tag == "snapshot" {
+			tag = "latest"
+		}
 		if override.CustomTag != "" {
 			tag = override.CustomTag
 		}
@@ -248,7 +251,7 @@ func (in *Installer) installFromRegistry(ctx context.Context, spec PackageCatalo
 			}
 			in.emit(spec.Slug, fmt.Sprintf("快照不可用 (%v)，平滑回退直连上游 %s...", err, spec.Repo))
 			tag := spec.PinnedVersion
-			if tag == "" {
+			if tag == "" || tag == "snapshot" {
 				tag = "latest"
 			}
 			resolved, err = ResolveFromUpstream(ctx, in.client, spec.Repo, spec.Slug, tag, arch, mirror)
