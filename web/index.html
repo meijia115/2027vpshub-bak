@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VPS Hub · 云主机控制面板</title>
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body>
+  <!-- 登录 / 2FA 页面 -->
+  <div id="auth-view" class="auth-shell hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark">VH</div>
+        <div>
+          <div class="brand-title">VPS Hub</div>
+          <div class="brand-sub">Cloud Control Plane · ARM64 / AMD64</div>
+        </div>
+      </div>
+
+      <div id="auth-alert" class="alert alert-danger hidden"></div>
+
+      <form id="login-form" class="auth-form">
+        <div class="form-group">
+          <label for="login-username">管理员账号</label>
+          <input id="login-username" type="text" autocomplete="username" placeholder="admin" required>
+        </div>
+        <div class="form-group">
+          <label for="login-password">登录密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required>
+        </div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">安全登录</button>
+      </form>
+
+      <form id="totp-form" class="auth-form hidden">
+        <div class="totp-hint">该账号已启用 TOTP 双因素认证，请输入验证器中的 6 位动态口令。</div>
+        <div class="form-group">
+          <label for="totp-code">6 位动态验证码</label>
+          <input id="totp-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" required>
+        </div>
+        <div class="btn-row">
+          <button id="totp-back" type="button" class="btn btn-ghost">返回上一步</button>
+          <button id="totp-submit" type="submit" class="btn btn-primary" style="flex:1;">验证并进入</button>
+        </div>
+      </form>
+
+      <div class="auth-footer">
+        <span>Argon2id + AES-256-GCM 保护</span>
+        <span>连续 5 次失败将锁定 IP 15 分钟</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主控制台（严格 1200px 居中容器） -->
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <div class="topbar-left">
+          <div class="brand-inline" id="nav-brand">
+            <span class="brand-mark sm">VH</span>
+            <span class="brand-name">VPS Hub</span>
+            <span id="host-arch-badge" class="pill pill-blue">--</span>
+          </div>
+          <nav class="topnav" id="main-nav">
+            <button class="nav-item active" data-tab="store">软件商店</button>
+            <button class="nav-item" data-tab="sites">网站管理</button>
+            <button class="nav-item" data-tab="nodes">节点管理</button>
+            <button class="nav-item" data-tab="firewall">防火墙管理</button>
+            <button class="nav-item" data-tab="keepalive">网站保活</button>
+            <button class="nav-item" data-tab="backup">备份还原</button>
+          </nav>
+        </div>
+        <div class="topbar-right">
+          <span id="current-user-pill" class="user-pill">admin</span>
+          <button id="btn-open-settings" class="btn btn-ghost btn-sm" title="系统设置">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+            系统设置
+          </button>
+          <button id="btn-logout" class="btn btn-danger-outline btn-sm">退出登录</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main-content">
+      <!-- 实时主机与底座状态条 -->
+      <section class="overview-strip card" id="overview-strip">
+        <div class="overview-grid">
+          <div class="stat-cell">
+            <div class="stat-label">主机 / 系统</div>
+            <div class="stat-val" id="ov-host">加载中...</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-label">内存 / Swap</div>
+            <div class="stat-val" id="ov-mem">--</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-label">公网 IPv4 / IPv6</div>
+            <div class="stat-val mono" id="ov-ip">--</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-label">核心底座状态</div>
+            <div class="stat-services" id="ov-services">--</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 动态模块内容区 -->
+      <section id="module-container"></section>
+    </main>
+  </div>
+
+  <!-- 通用二次确认弹窗 -->
+  <div id="confirm-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="confirm-title">确认操作</h3>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="confirm-cancel" type="button" class="btn btn-ghost">取消</button>
+        <button id="confirm-ok" type="button" class="btn btn-danger">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="assets/js/api.js"></script>
+  <script src="assets/js/modules/settings.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

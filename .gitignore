@@ -1,0 +1,12 @@
+dist/
+*.db
+*.db-shm
+*.db-wal
+*.enc
+*.key
+*.crt
+*.pem
+vps-hub
+vps-hub-linux-*
+.DS_Store
+Thumbs.db

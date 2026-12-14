@@ -1,0 +1,270 @@
+name: Sync Dependency Snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot_tag:
+        description: "Release tag to create or update for mirrored dependency assets"
+        required: false
+        default: "deps-snapshot-v1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync-deps:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SNAPSHOT_TAG: ${{ inputs.snapshot_tag || 'deps-snapshot-v1' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install required tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl jq coreutils >/dev/null
+
+      - name: Fetch, verify, and manifest 8 upstream software packages
+        run: |
+          set -euo pipefail
+          mkdir -p snapshots
+          SYNC_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          MANIFEST_ITEMS="[]"
+
+          api_get() {
+            local url="$1"
+            curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$url"
+          }
+
+          verify_asset_hash() {
+            local release_json="$1"
+            local asset_name="$2"
+            local asset_digest="$3"
+            local file_path="$4"
+
+            local actual_sha256
+            actual_sha256=$(sha256sum "$file_path" | awk '{print $1}')
+
+            # 1) Prefer GitHub API asset.digest (sha256:<hex>)
+            if [[ "$asset_digest" == sha256:* ]]; then
+              local expected="${asset_digest#sha256:}"
+              if [[ "$actual_sha256" != "$expected" ]]; then
+                echo "ERROR: $asset_name digest mismatch (expected $expected, got $actual_sha256)" >&2
+                return 1
+              fi
+              echo "Verified $asset_name via GitHub API digest: $actual_sha256"
+              return 0
+            fi
+
+            # 2) Fallback: matching .dgst asset
+            local dgst_url
+            dgst_url=$(printf '%s' "$release_json" | jq -r --arg n "${asset_name}.dgst" '.assets[] | select(.name == $n) | .browser_download_url' | head -n1)
+            if [[ -n "$dgst_url" ]]; then
+              local dgst_txt
+              dgst_txt=$(curl -fsSL "$dgst_url")
+              local expected
+              expected=$(printf '%s\n' "$dgst_txt" | awk '/SHA2-256|SHA256/{print $NF}' | tr -d '\r\n' | head -n1)
+              if [[ -n "$expected" ]]; then
+                if [[ "$actual_sha256" != "$expected" ]]; then
+                  echo "ERROR: $asset_name .dgst mismatch (expected $expected, got $actual_sha256)" >&2
+                  return 1
+                fi
+                echo "Verified $asset_name via .dgst: $actual_sha256"
+                return 0
+              fi
+            fi
+
+            # 3) Fallback: checksums / SHA256SUMS / .sha256 asset
+            local csum_url
+            csum_url=$(printf '%s' "$release_json" | jq -r --arg n "$asset_name" '
+              .assets[] | select(.name == ($n + ".sha256") or (.name | test("checksum|sha256|SHA256SUMS"; "i"))) | .browser_download_url
+            ' | head -n1)
+            if [[ -n "$csum_url" ]]; then
+              local csum_txt line expected
+              csum_txt=$(curl -fsSL "$csum_url")
+              line=$(printf '%s\n' "$csum_txt" | grep -F "$asset_name" | head -n1 || true)
+              expected=$(printf '%s' "$line" | awk '{print $1}' | tr -d '\r\n')
+              if [[ ${#expected} -eq 64 ]]; then
+                if [[ "$actual_sha256" != "$expected" ]]; then
+                  echo "ERROR: $asset_name checksums mismatch (expected $expected, got $actual_sha256)" >&2
+                  return 1
+                fi
+                echo "Verified $asset_name via checksums (SHA-256): $actual_sha256"
+                return 0
+              elif [[ ${#expected} -eq 128 ]]; then
+                local actual_sha512
+                actual_sha512=$(sha512sum "$file_path" | awk '{print $1}')
+                if [[ "$actual_sha512" != "$expected" ]]; then
+                  echo "ERROR: $asset_name checksums mismatch (SHA-512)" >&2
+                  return 1
+                fi
+                echo "Verified $asset_name via checksums (SHA-512); SHA-256=$actual_sha256"
+                return 0
+              fi
+            fi
+
+            echo "WARN: no upstream digest/checksum file published for $asset_name; recorded sha256=$actual_sha256"
+            return 0
+          }
+
+          sync_dual_arch_package() {
+            local slug="$1"
+            local repo="$2"
+            local pinned_tag="$3"
+            local mode="latest"
+            local rel_json
+
+            if [[ -n "$pinned_tag" ]]; then
+              mode="pinned"
+              rel_json=$(api_get "https://api.github.com/repos/${repo}/releases/tags/${pinned_tag}")
+            else
+              rel_json=$(api_get "https://api.github.com/repos/${repo}/releases/latest")
+              # HyNetworks/hysteria uses app/ prefixed tags
+              if [[ "$repo" == "HyNetworks/hysteria" ]]; then
+                local tag_chk
+                tag_chk=$(printf '%s' "$rel_json" | jq -r '.tag_name')
+                if [[ "$tag_chk" != app/* ]]; then
+                  rel_json=$(api_get "https://api.github.com/repos/${repo}/releases?per_page=20" | jq '[.[] | select(.prerelease == false and (.tag_name | startswith("app/")))] | .[0]')
+                fi
+              fi
+            fi
+
+            local tag_name
+            tag_name=$(printf '%s' "$rel_json" | jq -r '.tag_name')
+            echo "=== Syncing $slug ($repo @ $tag_name, mode=$mode) ==="
+
+            local exclude_re='android|musl|freebsd|darwin|windows|openbsd|netbsd|mips|riscv|s390x|ppc64|386|armv5|armv6|armv7|\.deb$|\.rpm$|\.apk$|\.dgst$|\.sha256$|\.sha512$|\.sig$|\.asc$|\.minisig$|\.sbom|avx|v3|lite|desktop'
+            local amd64_re='linux[-_.]?(amd64|x86_64|64)(\.|$)'
+            local arm64_re='linux[-_.]?(arm64|aarch64)([-_.]v8a)?(\.|$)'
+
+            local amd64_info arm64_info
+            amd64_info=$(printf '%s' "$rel_json" | jq -c --arg ex "$exclude_re" --arg re "$amd64_re" '
+              [.assets[] | select((.name | test($ex; "i") | not) and (.name | test($re; "i")))] | sort_by(.name | length) | .[0] // empty
+            ')
+            arm64_info=$(printf '%s' "$rel_json" | jq -c --arg ex "$exclude_re" --arg re "$arm64_re" '
+              [.assets[] | select((.name | test($ex; "i") | not) and (.name | test($re; "i")))] | sort_by(.name | length) | .[0] // empty
+            ')
+
+            if [[ -z "$amd64_info" || -z "$arm64_info" ]]; then
+              echo "ERROR: failed to match amd64/arm64 assets for $repo ($tag_name)" >&2
+              printf '%s' "$rel_json" | jq -r '.assets[].name' >&2
+              exit 1
+            fi
+
+            local amd64_name amd64_url amd64_digest arm64_name arm64_url arm64_digest
+            amd64_name=$(printf '%s' "$amd64_info" | jq -r '.name')
+            amd64_url=$(printf '%s' "$amd64_info" | jq -r '.browser_download_url')
+            amd64_digest=$(printf '%s' "$amd64_info" | jq -r '.digest // ""')
+
+            arm64_name=$(printf '%s' "$arm64_info" | jq -r '.name')
+            arm64_url=$(printf '%s' "$arm64_info" | jq -r '.browser_download_url')
+            arm64_digest=$(printf '%s' "$arm64_info" | jq -r '.digest // ""')
+
+            curl -fsSL "$amd64_url" -o "snapshots/${amd64_name}"
+            verify_asset_hash "$rel_json" "$amd64_name" "$amd64_digest" "snapshots/${amd64_name}"
+            local amd64_sha
+            amd64_sha=$(sha256sum "snapshots/${amd64_name}" | awk '{print $1}')
+
+            curl -fsSL "$arm64_url" -o "snapshots/${arm64_name}"
+            verify_asset_hash "$rel_json" "$arm64_name" "$arm64_digest" "snapshots/${arm64_name}"
+            local arm64_sha
+            arm64_sha=$(sha256sum "snapshots/${arm64_name}" | awk '{print $1}')
+
+            MANIFEST_ITEMS=$(printf '%s' "$MANIFEST_ITEMS" | jq -c \
+              --arg slug "$slug" \
+              --arg repo "$repo" \
+              --arg ver "$tag_name" \
+              --arg mode "$mode" \
+              --arg a64n "$amd64_name" \
+              --arg a64s "$amd64_sha" \
+              --arg r64n "$arm64_name" \
+              --arg r64s "$arm64_sha" \
+              --arg ts "$SYNC_TIME" \
+              '. + [{
+                slug: $slug,
+                repo: $repo,
+                version: $ver,
+                policy: $mode,
+                synced_at: $ts,
+                assets: {
+                  amd64: { filename: $a64n, sha256: $a64s },
+                  arm64: { filename: $r64n, sha256: $r64s }
+                }
+              }]')
+          }
+
+          sync_acme_tarball() {
+            local slug="acme"
+            local repo="acmesh-official/acme.sh"
+            local rel_json tag_name filename sha
+            rel_json=$(api_get "https://api.github.com/repos/${repo}/releases/latest")
+            tag_name=$(printf '%s' "$rel_json" | jq -r '.tag_name')
+            echo "=== Syncing $slug ($repo @ $tag_name, source tarball) ==="
+
+            filename="acme.sh-${tag_name}.tar.gz"
+            curl -fsSL "https://github.com/${repo}/archive/refs/tags/${tag_name}.tar.gz" -o "snapshots/${filename}"
+            tar -tzf "snapshots/${filename}" >/dev/null
+            sha=$(sha256sum "snapshots/${filename}" | awk '{print $1}')
+
+            MANIFEST_ITEMS=$(printf '%s' "$MANIFEST_ITEMS" | jq -c \
+              --arg slug "$slug" \
+              --arg repo "$repo" \
+              --arg ver "$tag_name" \
+              --arg fn "$filename" \
+              --arg sha "$sha" \
+              --arg ts "$SYNC_TIME" \
+              '. + [{
+                slug: $slug,
+                repo: $repo,
+                version: $ver,
+                policy: "latest",
+                synced_at: $ts,
+                assets: {
+                  noarch: { filename: $fn, sha256: $sha }
+                }
+              }]')
+          }
+
+          # 6 unpinned (latest) packages
+          sync_dual_arch_package "xray" "XTLS/Xray-core" ""
+          sync_dual_arch_package "caddy" "caddyserver/caddy" ""
+          sync_dual_arch_package "hysteria" "HyNetworks/hysteria" ""
+          sync_dual_arch_package "dae" "daeuniverse/dae" ""
+          sync_dual_arch_package "openlist" "OpenListTeam/OpenList" ""
+          sync_acme_tarball
+
+          # 2 pinned packages
+          sync_dual_arch_package "teldrive" "tgdrive/teldrive" "v2.0.17"
+          sync_dual_arch_package "rclone" "tgdrive/rclone" "v1.68.3"
+
+          # Generate unified deps-manifest.json and clean SHA256SUMS (no snapshots/ prefix)
+          jq -n --arg tag "$SNAPSHOT_TAG" --arg ts "$SYNC_TIME" --argjson pkgs "$MANIFEST_ITEMS" '{
+            snapshot_tag: $tag,
+            synced_at: $ts,
+            packages: $pkgs
+          }' > snapshots/deps-manifest.json
+
+          (
+            cd snapshots
+            sha256sum * > SHA256SUMS.tmp
+            mv SHA256SUMS.tmp SHA256SUMS
+            cat SHA256SUMS
+          )
+          cat snapshots/deps-manifest.json
+
+      - name: Publish or update snapshot Release
+        run: |
+          set -euo pipefail
+          if gh release view "${SNAPSHOT_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${SNAPSHOT_TAG}" snapshots/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${SNAPSHOT_TAG}" --repo "${GITHUB_REPOSITORY}" --notes "Automated dependency snapshot updated at $(date -u +%Y-%m-%dT%H:%M:%SZ). See deps-manifest.json and SHA256SUMS."
+          else
+            gh release create "${SNAPSHOT_TAG}" snapshots/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Dependency Snapshot (${SNAPSHOT_TAG})" \
+              --notes "Automated dependency snapshot created at $(date -u +%Y-%m-%dT%H:%M:%SZ). See deps-manifest.json and SHA256SUMS." \
+              --prerelease
+          fi

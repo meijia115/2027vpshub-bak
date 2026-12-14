@@ -1,0 +1,260 @@
+package sys
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// HostInfo describes runtime hardware, OS, kernel, and networking properties.
+type HostInfo struct {
+	Hostname      string `json:"hostname"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
+	KernelVersion string `json:"kernel_version"`
+	HasBTF        bool   `json:"has_btf"`
+	IsContainer   bool   `json:"is_container"`
+	TotalRAMMB    int64  `json:"total_ram_mb"`
+	AvailRAMMB    int64  `json:"avail_ram_mb"`
+	TotalSwapMB   int64  `json:"total_swap_mb"`
+	PublicIPv4    string `json:"public_ipv4"`
+	PublicIPv6    string `json:"public_ipv6"`
+	DefaultIface  string `json:"default_iface"`
+	SSHPort       int    `json:"ssh_port"`
+	BootID        string `json:"boot_id"`
+}
+
+// CollectHostInfo probes host capabilities safely without failing on missing optional sysfs files.
+func CollectHostInfo(ctx context.Context) HostInfo {
+	hostname, _ := os.Hostname()
+	totalRAM, availRAM, totalSwap := readMemInfoMB()
+	ipv4, ipv6 := DetectPublicIPs(ctx)
+
+	return HostInfo{
+		Hostname:      hostname,
+		OS:            readOSPrettyName(),
+		Arch:          runtime.GOARCH,
+		KernelVersion: readKernelVersion(),
+		HasBTF:        fileExists("/sys/kernel/btf/vmlinux"),
+		IsContainer:   detectContainer(),
+		TotalRAMMB:    totalRAM,
+		AvailRAMMB:    availRAM,
+		TotalSwapMB:   totalSwap,
+		PublicIPv4:    ipv4,
+		PublicIPv6:    ipv6,
+		DefaultIface:  DetectDefaultInterface(),
+		SSHPort:       DetectSSHPort(),
+		BootID:        GetBootID(),
+	}
+}
+
+func readOSPrettyName() string {
+	data, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return runtime.GOOS
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "PRETTY_NAME=") {
+			val := strings.TrimPrefix(line, "PRETTY_NAME=")
+			return strings.Trim(val, `"'`)
+		}
+	}
+	return runtime.GOOS
+}
+
+func readKernelVersion() string {
+	data, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func detectContainer() bool {
+	if fileExists("/.dockerenv") || fileExists("/run/.containerenv") {
+		return true
+	}
+	if data, err := os.ReadFile("/proc/1/environ"); err == nil {
+		s := string(data)
+		if strings.Contains(s, "container=lxc") || strings.Contains(s, "container=docker") {
+			return true
+		}
+	}
+	return false
+}
+
+func readMemInfoMB() (totalRAM, availRAM, totalSwap int64) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, 0, 0
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		kb, pErr := strconv.ParseInt(fields[1], 10, 64)
+		if pErr != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			totalRAM = kb / 1024
+		case "MemAvailable:":
+			availRAM = kb / 1024
+		case "SwapTotal:":
+			totalSwap = kb / 1024
+		}
+	}
+	return totalRAM, availRAM, totalSwap
+}
+
+// DetectDefaultInterface inspects /proc/net/route for the interface holding the default route.
+func DetectDefaultInterface() string {
+	f, err := os.Open("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	first := true
+	for scanner.Scan() {
+		if first {
+			first = false
+			continue
+		}
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 2 && fields[1] == "00000000" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// DetectSSHPort parses /etc/ssh/sshd_config and drop-ins for the configured SSH port (defaults to 22).
+func DetectSSHPort() int {
+	candidates := []string{"/etc/ssh/sshd_config"}
+	if matches, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
+		candidates = append(candidates, matches...)
+	}
+	port := 22
+	for _, path := range candidates {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 && strings.EqualFold(fields[0], "Port") {
+				if p, pErr := strconv.Atoi(fields[1]); pErr == nil && p > 0 && p <= 65535 {
+					port = p
+				}
+			}
+		}
+	}
+	return port
+}
+
+// GetBootID reads the current kernel boot UUID used to detect reboots for traffic counters.
+func GetBootID() string {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// GetIfaceTxBytes reads cumulative transmitted bytes for iface from sysfs.
+func GetIfaceTxBytes(iface string) (int64, error) {
+	path := filepath.Join("/sys/class/net", filepath.Clean(iface), "statistics", "tx_bytes")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+}
+
+// DetectPublicIPs resolves public IPv4 and IPv6 addresses via local interfaces and quick HTTP lookup.
+func DetectPublicIPs(ctx context.Context) (ipv4, ipv6 string) {
+	ifaces, _ := net.Interfaces()
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip := ipNet.IP
+			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil && ipv4 == "" {
+				ipv4 = v4.String()
+			} else if ip.To4() == nil && ipv6 == "" {
+				ipv6 = ip.String()
+			}
+		}
+	}
+
+	if ipv4 == "" {
+		ipv4 = fetchExternalIP(ctx, "https://api4.ipify.org")
+	}
+	if ipv6 == "" {
+		ipv6 = fetchExternalIP(ctx, "https://api6.ipify.org")
+	}
+	return ipv4, ipv6
+}
+
+func fetchExternalIP(ctx context.Context, url string) string {
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ""
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if err != nil {
+		return ""
+	}
+	ipStr := strings.TrimSpace(string(body))
+	if net.ParseIP(ipStr) == nil {
+		return ""
+	}
+	return ipStr
+}

@@ -1,0 +1,116 @@
+(function (global) {
+  "use strict";
+
+  function detectEntryPrefix() {
+    var path = window.location.pathname || "/";
+    var m = path.match(/^\/([^/]+)(\/|$)/);
+    if (!m || !m[1]) {
+      return "";
+    }
+    return "/" + m[1];
+  }
+
+  var state = {
+    entryPrefix: detectEntryPrefix(),
+    csrfToken: "",
+    username: "",
+    totpEnabled: false,
+    overview: null
+  };
+
+  async function request(method, apiPath, body) {
+    var headers = { "Accept": "application/json" };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (method !== "GET" && method !== "HEAD" && state.csrfToken) {
+      headers["X-CSRF-Token"] = state.csrfToken;
+    }
+
+    var resp = await fetch(state.entryPrefix + apiPath, {
+      method: method,
+      credentials: "same-origin",
+      headers: headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+
+    var data = {};
+    var text = await resp.text();
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (e) {
+        data = { error: text };
+      }
+    }
+
+    if (!resp.ok) {
+      var err = new Error(data.error || ("HTTP " + resp.status));
+      err.status = resp.status;
+      err.data = data;
+      if (resp.status === 401 && typeof global.onUnauthorized === "function") {
+        global.onUnauthorized();
+      }
+      throw err;
+    }
+    return data;
+  }
+
+  function showToast(msg, kind) {
+    var container = document.getElementById("toast-container");
+    if (!container) return;
+    var el = document.createElement("div");
+    el.className = "toast " + (kind || "");
+    el.textContent = msg;
+    container.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 3500);
+  }
+
+  function uiConfirm(title, message) {
+    return new Promise(function (resolve) {
+      var modal = document.getElementById("confirm-modal");
+      var titleEl = document.getElementById("confirm-title");
+      var msgEl = document.getElementById("confirm-message");
+      var btnOk = document.getElementById("confirm-ok");
+      var btnCancel = document.getElementById("confirm-cancel");
+
+      titleEl.textContent = title || "确认操作";
+      msgEl.textContent = message || "";
+      modal.classList.remove("hidden");
+
+      function cleanup(result) {
+        modal.classList.add("hidden");
+        btnOk.removeEventListener("click", onOk);
+        btnCancel.removeEventListener("click", onCancel);
+        resolve(result);
+      }
+      function onOk() { cleanup(true); }
+      function onCancel() { cleanup(false); }
+
+      btnOk.addEventListener("click", onOk);
+      btnCancel.addEventListener("click", onCancel);
+    });
+  }
+
+  function escapeHTML(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  global.VpsApi = {
+    state: state,
+    get: function (p) { return request("GET", p); },
+    post: function (p, b) { return request("POST", p, b); },
+    put: function (p, b) { return request("PUT", p, b); },
+    del: function (p, b) { return request("DELETE", p, b); },
+    toast: showToast,
+    confirm: uiConfirm,
+    esc: escapeHTML
+  };
+})(window);

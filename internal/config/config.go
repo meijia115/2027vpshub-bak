@@ -1,0 +1,69 @@
+package config
+
+import "path/filepath"
+
+// BuildInfo carries compile-time release metadata injected via -ldflags.
+type BuildInfo struct {
+	Version   string `json:"version"`
+	Commit    string `json:"commit"`
+	BuildDate string `json:"build_date"`
+}
+
+// Paths defines all filesystem locations used by VPS Hub and managed services.
+type Paths struct {
+	BaseDir            string
+	MasterKeyPath      string
+	DBPath             string
+	PanelCertPath      string
+	PanelKeyPath       string
+	CertsDir           string
+	BackupsDir         string
+	ACMEWebroot        string
+	CaddyfilePath      string
+	CaddySitesDir      string
+	XrayConfigPath     string
+	HysteriaConfigPath string
+	DaeConfigPath      string
+	DaeGeoIPPath       string
+	SystemdDir         string
+}
+
+// DefaultPaths returns the production filesystem layout.
+func DefaultPaths() Paths {
+	base := "/etc/vps-hub"
+	return Paths{
+		BaseDir:            base,
+		MasterKeyPath:      filepath.Join(base, "master.key"),
+		DBPath:             filepath.Join(base, "vps-hub.db"),
+		PanelCertPath:      filepath.Join(base, "panel.crt"),
+		PanelKeyPath:       filepath.Join(base, "panel.key"),
+		CertsDir:           filepath.Join(base, "certs"),
+		BackupsDir:         filepath.Join(base, "backups"),
+		ACMEWebroot:        "/var/www/acme-challenge",
+		CaddyfilePath:      "/etc/caddy/Caddyfile",
+		CaddySitesDir:      "/etc/caddy/sites-enabled",
+		XrayConfigPath:     "/usr/local/etc/xray/config.json",
+		HysteriaConfigPath: "/etc/hysteria/config.yaml",
+		DaeConfigPath:      "/etc/dae/config.dae",
+		DaeGeoIPPath:       "/usr/local/share/dae/geoip.dat",
+		SystemdDir:         "/etc/systemd/system",
+	}
+}
+
+// Canonical setting keys stored in the SQLite settings table.
+const (
+	SettingPanelPort        = "panel_port"
+	SettingPanelEntryPath   = "panel_entry_path"
+	SettingPanelDomain      = "panel_domain"
+	SettingPanelMigrated443 = "panel_migrated_443"
+	SettingGitHubMirror     = "github_mirror_prefix"
+
+	SettingSMTPEnabled = "smtp_enabled"
+	SettingSMTPHost    = "smtp_host"
+	SettingSMTPPort    = "smtp_port"
+	SettingSMTPUser    = "smtp_user"
+	SettingSMTPPass    = "smtp_pass_enc"
+	SettingSMTPFrom    = "smtp_from"
+	SettingSMTPTo      = "smtp_to"
+	SettingSMTPTLSMode = "smtp_tls_mode"
+)

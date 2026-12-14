@@ -1,0 +1,115 @@
+package hub
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/meijia115/2027vpshub/internal/auth"
+	"github.com/meijia115/2027vpshub/internal/config"
+	"github.com/meijia115/2027vpshub/internal/db"
+	"github.com/meijia115/2027vpshub/internal/sys"
+)
+
+type pendingTOTPEntry struct {
+	Secret    string
+	ExpiresAt time.Time
+}
+
+// Server serves the VPS Hub HTTPS control plane and API.
+type Server struct {
+	paths     config.Paths
+	store     *db.Store
+	authMgr   *auth.Manager
+	runner    sys.Runner
+	sse       *SSEBroker
+	buildInfo config.BuildInfo
+
+	pendingTOTPMu sync.Mutex
+	pendingTOTP   map[int64]pendingTOTPEntry
+}
+
+// NewServer constructs a Server instance ready to handle requests or serve over HTTPS.
+func NewServer(paths config.Paths, store *db.Store, buildInfo config.BuildInfo) *Server {
+	return &Server{
+		paths:       paths,
+		store:       store,
+		authMgr:     auth.NewManager(store),
+		runner:      sys.ExecRunner{},
+		sse:         NewSSEBroker(),
+		buildInfo:   buildInfo,
+		pendingTOTP: make(map[int64]pendingTOTPEntry),
+	}
+}
+
+// Handler builds the full HTTP handler chain (useful for integration tests with httptest).
+func (s *Server) Handler() http.Handler {
+	return s.buildMux()
+}
+
+func (s *Server) getEntryPath() string {
+	val, err := s.store.GetSettingOrDefault(config.SettingPanelEntryPath, "")
+	if err != nil {
+		return ""
+	}
+	return val
+}
+
+// Run starts the HTTPS server and blocks until ctx is cancelled.
+func (s *Server) Run(ctx context.Context) error {
+	port, err := s.store.GetSettingOrDefault(config.SettingPanelPort, "")
+	if err != nil || port == "" {
+		return errors.New("panel_port is not initialized; run `vps-hub init` first")
+	}
+	entry := s.getEntryPath()
+	if entry == "" {
+		return errors.New("panel_entry_path is not initialized; run `vps-hub init` first")
+	}
+
+	migratedStr, _ := s.store.GetSettingOrDefault(config.SettingPanelMigrated443, "false")
+	listenHost := "0.0.0.0"
+	if migratedStr == "true" || migratedStr == "1" {
+		// Once migrated behind local Caddy :443, bind loopback only.
+		listenHost = "127.0.0.1"
+	}
+	addr := fmt.Sprintf("%s:%s", listenHost, port)
+
+	cert, err := tls.LoadX509KeyPair(s.paths.PanelCertPath, s.paths.PanelKeyPath)
+	if err != nil {
+		return fmt.Errorf("load panel TLS keypair (%s, %s): %w", s.paths.PanelCertPath, s.paths.PanelKeyPath, err)
+	}
+
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           s.buildMux(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("VPS Hub listening on https://%s/%s/", addr, entry)
+		if serveErr := httpServer.ListenAndServeTLS("", ""); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(shutCtx)
+	case serveErr := <-errCh:
+		return serveErr
+	}
+}
