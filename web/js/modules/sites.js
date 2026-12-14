@@ -6,7 +6,6 @@
   var activeSub = "sites";
   var sitesData = { sites: [], fsm: {}, presets: [], panel: {} };
   var certsData = { certs: [], acme_settings: {} };
-  var acmeLogs = [];
 
   var DNS_PRESET_FIELDS = {
     dns_cf: [
@@ -27,21 +26,21 @@
     ]
   };
 
-  function appendACMELog(topic, msg) {
-    var ts = new Date().toLocaleTimeString();
-    acmeLogs.push("[" + ts + "] [" + topic + "] " + msg);
-    if (acmeLogs.length > 250) acmeLogs = acmeLogs.slice(acmeLogs.length - 250);
-    var box = document.getElementById("acme-sse-console");
-    if (box) {
-      box.textContent = acmeLogs.join("\n");
-      box.scrollTop = box.scrollHeight;
-    }
+  function normalizeSubtab(sub) {
+    if (sub === "certs") return "certs";
+    if (sub === "migrate") return "migrate";
+    return "sites";
   }
 
-  window.addEventListener("vpshub:acme_log", function (e) {
-    var d = e.detail || {};
-    appendACMELog(d.topic || "acme", d.message || "");
-  });
+  function openGlobalAcmeLogs(topic, msg) {
+    if (global.VpsApp && global.VpsApp.logDrawer) {
+      if (msg) {
+        global.VpsApp.logDrawer.setRunning(true, "证书任务执行中");
+        global.VpsApp.logDrawer.append(topic || "acme", msg);
+      }
+      global.VpsApp.logDrawer.open();
+    }
+  }
 
   window.addEventListener("vpshub:acme_done", function (e) {
     var d = e.detail || {};
@@ -58,21 +57,31 @@
     }
   });
 
-  async function renderSitesModule(container) {
+  function switchSubtab(sub) {
+    activeSub = normalizeSubtab(sub);
+    document.querySelectorAll("#sites-subtabs .subtab-btn").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-sub") === activeSub);
+    });
+    renderSubBody();
+  }
+
+  async function renderSitesModule(container, opts) {
+    if (opts && opts.subtab) {
+      activeSub = normalizeSubtab(opts.subtab);
+    }
+
     container.innerHTML =
-      '<div class="subtabs">' +
-      '  <button class="subtab-btn ' + (activeSub === "sites" ? "active" : "") + '" data-sub="sites">站点管理 (Caddy)</button>' +
-      '  <button class="subtab-btn ' + (activeSub === "certs" ? "active" : "") + '" data-sub="certs">证书管理 (acme.sh)</button>' +
+      '<div class="subtabs" id="sites-subtabs">' +
+      '  <button type="button" class="subtab-btn ' + (activeSub === "sites" ? "active" : "") + '" data-sub="sites">站点管理 (Caddy)</button>' +
+      '  <button type="button" class="subtab-btn ' + (activeSub === "certs" ? "active" : "") + '" data-sub="certs">证书管理 (acme.sh)</button>' +
+      '  <button type="button" class="subtab-btn ' + (activeSub === "migrate" ? "active" : "") + '" data-sub="migrate">面板 443 隐身迁移</button>' +
       '</div>' +
       '<div id="sites-module-body"></div>' +
       '<div id="sites-modal-host"></div>';
 
-    var btns = container.querySelectorAll(".subtab-btn");
-    btns.forEach(function (b) {
+    container.querySelectorAll("#sites-subtabs .subtab-btn").forEach(function (b) {
       b.addEventListener("click", function () {
-        activeSub = b.getAttribute("data-sub");
-        btns.forEach(function (x) { x.classList.toggle("active", x === b); });
-        renderSubBody();
+        switchSubtab(b.getAttribute("data-sub"));
       });
     });
 
@@ -84,40 +93,46 @@
     if (!body) return;
     if (activeSub === "certs") {
       await renderCertsTab(body);
+    } else if (activeSub === "migrate") {
+      await renderMigrateTab(body);
     } else {
       await renderSitesTab(body);
     }
   }
 
+  // ==================== TAB 1: SITES (CADDY) ====================
   async function renderSitesTab(body) {
-    body.innerHTML = '<div class="card"><div class="card-body">加载站点与 Caddy 状态机中...</div></div>';
+    body.innerHTML = '<div class="card"><div class="card-body">加载站点与服务状态中...</div></div>';
     try {
-      var res = await api.get("/api/sites");
-      var certsRes = await api.get("/api/certs");
+      var settled = await Promise.allSettled([
+        api.get("/api/sites"),
+        api.get("/api/certs")
+      ]);
+      if (settled[0].status !== "fulfilled") {
+        throw settled[0].reason || new Error("加载站点失败");
+      }
+      var res = settled[0].value;
+      var certsRes = settled[1].status === "fulfilled" ? settled[1].value : { certs: [], acme_settings: {} };
       sitesData = res;
       certsData = certsRes;
 
       var fsm = res.fsm || {};
-      var panel = res.panel || {};
-      var isStateB = !!fsm.proxy_protocol_127_0_0_1_8443;
-      var fsmBadge = isStateB
-        ? '<span class="pill pill-green">状态 B · Xray Reality 回落 (127.0.0.1:8443 proxy_protocol)</span>'
-        : '<span class="pill pill-blue">状态 A · 冷启动透传 (127.0.0.1:8443 标准 TLS)</span>';
-
-      var certOptions = (certsRes.certs || []).filter(function (c) { return c.cert_exists; }).map(function (c) {
-        return '<option value="' + api.esc(c.domain) + '">' + api.esc(c.domain) + ' (剩余 ' + c.days_remaining + ' 天)</option>';
-      }).join("");
+      var isCoexist443 = !!fsm.proxy_protocol_127_0_0_1_8443;
+      var modeBadge = isCoexist443
+        ? '<span class="pill pill-green">与 Xray Reality 共用 443 模式 ' + ui.tip("与 Xray Reality 共用 443 模式", "当前由 Xray 在 TCP 443 统一接待外网连接，识别为正常网页访客时通过本地 127.0.0.1:8443 (proxy_protocol) 转发给 Caddy，并自动透传访客真实 IP。") + '</span>'
+        : '<span class="pill pill-blue">标准 HTTPS 模式 ' + ui.tip("标准 HTTPS 模式", "当前 Caddy 在 127.0.0.1:8443 使用标准 TLS 直接承接网站访问，适合单独建站或未开启 Xray 节点时使用。") + '</span>';
 
       body.innerHTML =
-        '<div class="card" style="margin-bottom:16px;">' +
+        '<div class="card">' +
         '  <div class="card-header" style="flex-wrap:wrap;">' +
         '    <div>' +
-        '      <h2 class="card-title">Caddy 站点管理 & Xray 状态机联动</h2>' +
-        '      <div class="card-sub">所有站点强制绑定 127.0.0.1:8443 并屏蔽 .env/.git/*.sqlite*；:80 始终保持明文 HTTP ACME 放行</div>' +
+        '      <h2 class="card-title">Caddy 站点管理</h2>' +
+        '      <div class="card-sub">自动配置 HTTPS 与危险路径（.env/.git/*.sqlite*）屏蔽；:80 始终保持明文 HTTP 证书续期放行</div>' +
         '    </div>' +
-        '    <div class="btn-row">' + fsmBadge +
-        '      <button id="btn-view-caddyfile" class="btn btn-ghost btn-sm">查看 Caddyfile</button>' +
-        '      <button id="btn-new-site" class="btn btn-primary btn-sm">新建站点</button>' +
+        '    <div class="btn-row">' + modeBadge +
+        '      <button id="btn-view-caddyfile" class="btn btn-ghost btn-sm" type="button">查看 Caddyfile</button>' +
+        '      <button id="btn-go-migrate-sub" class="btn btn-ghost btn-sm" type="button">面板 443 迁移</button>' +
+        '      <button id="btn-new-site" class="btn btn-primary btn-sm" type="button">新建站点</button>' +
         '    </div>' +
         '  </div>' +
         '  <div class="card-body table-wrap">' +
@@ -126,41 +141,15 @@
         '      <tbody id="sites-table-body"></tbody>' +
         '    </table>' +
         '  </div>' +
-        '</div>' +
-        '<div class="card">' +
-        '  <div class="card-header">' +
-        '    <div>' +
-        '      <h3 class="card-title">面板入口迁移至 :443 域名</h3>' +
-        '      <div class="card-sub">绑定已签 ACME 证书的域名后，通过 Caddy :8443 隐身反代至本机面板，并支持自动关闭临时高位端口</div>' +
-        '    </div>' +
-        (panel.migrated_443
-          ? '<span class="pill pill-green">已迁移: ' + api.esc(panel.domain) + '</span>'
-          : '<span class="pill pill-gray">当前临时高位端口: ' + api.esc(panel.port || "-") + '</span>') +
-        '  </div>' +
-        '  <div class="card-body">' +
-        '    <div class="form-grid" style="align-items:end;">' +
-        '      <div class="form-group" style="margin-bottom:0;">' +
-        '        <label>选择已签发证书的域名</label>' +
-        '        <select id="mig-domain">' + (certOptions || '<option value="">请先在「证书管理」签发域名证书</option>') + '</select>' +
-        '      </div>' +
-        '      <div class="form-group" style="margin-bottom:0;">' +
-        '        <label class="check-row"><input id="mig-close-port" type="checkbox" checked> 迁移后关闭临时高位端口（重启切换至 127.0.0.1 回环）</label>' +
-        '      </div>' +
-        '    </div>' +
-        '    <div class="btn-row" style="margin-top:14px;">' +
-        '      <button id="btn-migrate-panel" class="btn btn-primary btn-sm" ' + (certOptions ? '' : 'disabled') + '>绑定面板域名并迁移至 :443</button>' +
-        '    </div>' +
-        '    <div id="mig-result" class="secret-box hidden" style="margin-top:12px;"></div>' +
-        '  </div>' +
         '</div>';
 
       renderSitesRows();
 
       document.getElementById("btn-new-site").addEventListener("click", function () { openSiteModal(null); });
       document.getElementById("btn-view-caddyfile").addEventListener("click", openCaddyfileModal);
-      document.getElementById("btn-migrate-panel").addEventListener("click", runPanelMigration);
+      document.getElementById("btn-go-migrate-sub").addEventListener("click", function () { switchSubtab("migrate"); });
     } catch (err) {
-      body.innerHTML = '<div class="card"><div class="card-body" style="color:#DC2626;">加载失败: ' + api.esc(err.message) + '</div></div>';
+      body.innerHTML = '<div class="card"><div class="card-body" style="color:var(--danger);">加载失败: ' + api.esc(err.message) + '</div></div>';
     }
   }
 
@@ -169,7 +158,7 @@
     if (!tbody) return;
     var list = sitesData.sites || [];
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" style="color:#64748B;">暂无托管站点，点击右上角「新建站点」添加。</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">暂无托管站点，点击右上角「新建站点」添加。</td></tr>';
       return;
     }
 
@@ -180,15 +169,15 @@
       if (s.xray_referenced) badges.push('<span class="pill pill-blue">Xray 伪装引用</span>');
       if (s.hy2_referenced) badges.push('<span class="pill pill-green">Hy2 域名绑定</span>');
       if (s.is_panel) badges.push('<span class="pill pill-gray">控制面板</span>');
-      if (badges.length === 0) badges.push('<span style="color:#94A3B8;">-</span>');
+      if (badges.length === 0) badges.push('<span style="color:var(--muted);">-</span>');
 
       var btns = '';
       if (s.site_type === "static" || s.site_type === "php") {
-        btns += '<button class="btn btn-ghost btn-sm" data-sact="files" data-id="' + s.id + '">上传程序 / 文件管理</button> ';
+        btns += '<button type="button" class="btn btn-ghost btn-sm" data-sact="files" data-id="' + s.id + '">上传程序 / 文件管理</button> ';
       }
-      btns += '<button class="btn btn-ghost btn-sm" data-sact="edit" data-id="' + s.id + '">编辑</button> ';
+      btns += '<button type="button" class="btn btn-ghost btn-sm" data-sact="edit" data-id="' + s.id + '">编辑</button> ';
       if (!s.is_panel) {
-        btns += '<button class="btn btn-danger-outline btn-sm" data-sact="del" data-id="' + s.id + '">删除</button>';
+        btns += '<button type="button" class="btn btn-danger-outline btn-sm" data-sact="del" data-id="' + s.id + '">删除</button>';
       }
 
       return '<tr>' +
@@ -197,7 +186,7 @@
         '<td class="mono">' + api.esc(target || "-") + '</td>' +
         '<td>' + badges.join(" ") + '</td>' +
         '<td><span class="pill ' + (s.enabled ? "pill-green" : "pill-gray") + '">' + (s.enabled ? "已启用" : "已停用") + '</span></td>' +
-        '<td>' + btns + '</td>' +
+        '<td><div class="btn-row">' + btns + '</div></td>' +
         '</tr>';
     }).join("");
 
@@ -232,14 +221,25 @@
   function openSiteModal(existing) {
     var isEdit = !!existing;
     var s = existing || { domain: "", site_type: "static", root_path: "", upstream_url: "", php_fpm_sock: "/run/php/php8.3-fpm.sock", cert_domain: "", extra_caddy_snippet: "", enabled: true, is_panel: false };
-    var certs = (certsData.certs || []).map(function (c) {
-      return '<option value="' + api.esc(c.domain) + '">' + api.esc(c.domain) + '</option>';
+    var allCerts = certsData.certs || [];
+    var validCerts = allCerts.filter(function (c) { return c && c.cert_exists; });
+
+    var certs = allCerts.map(function (c) {
+      return '<option value="' + api.esc(c.domain) + '">' + api.esc(c.domain) + (c.cert_exists ? "" : " (未签发)") + '</option>';
     }).join("");
     var presetBtns = (sitesData.presets || []).map(function (p) {
       return '<button type="button" class="btn btn-ghost btn-sm" data-preset="' + api.esc(p.upstream_url) + '">' + api.esc(p.label) + '</button>';
     }).join(" ");
 
+    var noCertTip = (!isEdit && validCerts.length === 0)
+      ? '<div class="alert alert-warning dash-alert-row" style="margin-bottom:12px;">' +
+        '  <div class="dash-alert-text"><strong>尚未检测到可用 HTTPS 证书：</strong>建议先为域名签发免费证书，否则将临时使用自签证书。</div>' +
+        '  <button type="button" id="site-modal-go-cert" class="btn btn-primary btn-xs">前往证书管理签发</button>' +
+        '</div>'
+      : '';
+
     var body =
+      noCertTip +
       '<div class="form-grid">' +
       '  <div class="form-group"><label>站点域名 (FQDN)</label><input id="site-domain" type="text" placeholder="web.example.com" value="' + api.esc(s.domain) + '" ' + (s.is_panel ? "disabled" : "") + '></div>' +
       '  <div class="form-group"><label>站点类型</label><select id="site-type" ' + (s.is_panel ? "disabled" : "") + '><option value="static">静态站点</option><option value="php">PHP 8.3 站点</option><option value="proxy">反向代理</option>' + (s.is_panel ? '<option value="panel">面板入口</option>' : '') + '</select></div>' +
@@ -262,6 +262,14 @@
     showModal(isEdit ? ("编辑站点 · " + s.domain) : "新建 Caddy 站点", body);
     document.getElementById("site-type").value = s.site_type;
     document.getElementById("site-cert").value = s.cert_domain || "";
+
+    var goCertBtn = document.getElementById("site-modal-go-cert");
+    if (goCertBtn) {
+      goCertBtn.addEventListener("click", function () {
+        closeModal();
+        switchSubtab("certs");
+      });
+    }
 
     var domainInput = document.getElementById("site-domain");
     var rootInput = document.getElementById("site-root");
@@ -297,6 +305,7 @@
     });
 
     document.getElementById("site-save-btn").addEventListener("click", async function () {
+      var btn = document.getElementById("site-save-btn");
       var payload = {
         domain: document.getElementById("site-domain").value.trim(),
         site_type: document.getElementById("site-type").value,
@@ -307,6 +316,7 @@
         extra_caddy_snippet: document.getElementById("site-extra").value,
         enabled: document.getElementById("site-enabled").checked
       };
+      ui.setButtonLoading(btn, true, "校验重载中...");
       try {
         if (isEdit) {
           await api.put("/api/sites/" + s.id, payload);
@@ -319,50 +329,40 @@
         renderSubBody();
       } catch (err) {
         api.toast(err.message, "error");
+        ui.setButtonLoading(btn, false);
       }
     });
   }
 
   async function openCaddyfileModal() {
+    var btn = document.getElementById("btn-view-caddyfile");
+    if (btn) ui.setButtonLoading(btn, true, "读取中...");
     showModal("实时 Caddyfile 预览", '<pre id="cf-pre" class="terminal-box">加载中...</pre>');
     try {
       var res = await api.get("/api/sites/caddyfile");
-      document.getElementById("cf-pre").textContent = res.caddyfile || "(暂无 Caddyfile 内容)";
+      var pre = document.getElementById("cf-pre");
+      if (pre) pre.textContent = res.caddyfile || "(暂无 Caddyfile 内容)";
     } catch (err) {
-      document.getElementById("cf-pre").textContent = "加载失败: " + err.message;
+      var preErr = document.getElementById("cf-pre");
+      if (preErr) preErr.textContent = "加载失败: " + err.message;
+    } finally {
+      if (btn) ui.setButtonLoading(btn, false);
     }
   }
 
-  async function runPanelMigration() {
-    var domain = document.getElementById("mig-domain").value;
-    var closePort = document.getElementById("mig-close-port").checked;
-    if (!domain) return;
-    var ok = await api.confirm("确认迁移面板入口", "确定将控制面板绑定至 https://" + domain + "/:443 吗？" + (closePort ? " 迁移后将自动关闭临时高位端口并重启面板。" : ""));
-    if (!ok) return;
-    try {
-      var res = await api.post("/api/sites/migrate-panel", {
-        domain: domain,
-        close_temp_port: closePort
-      });
-      var box = document.getElementById("mig-result");
-      box.classList.remove("hidden");
-      box.innerHTML = '迁移成功！新面板访问地址：<a class="mono" href="' + api.esc(res.new_url) + '">' + api.esc(res.new_url) + '</a>';
-      api.toast("面板已迁移至 :443 域名", "success");
-      renderSubBody();
-    } catch (err) {
-      api.toast(err.message, "error");
-    }
-  }
-
+  // ==================== TAB 2: CERTS (ACME.SH) ====================
   async function renderCertsTab(body) {
     body.innerHTML =
-      '<div class="card" style="margin-bottom:16px;">' +
+      '<div class="card">' +
       '  <div class="card-header" style="flex-wrap:wrap;">' +
       '    <div>' +
       '      <h2 class="card-title">acme.sh SSL/TLS 证书中心</h2>' +
-      '      <div class="card-sub">支持 Google Trust Services (GTS EAB) / Let\'s Encrypt / ZeroSSL · HTTP-01 与加密 DNS-01 · 到期 &lt; 15 天续期失败自动邮件告警</div>' +
+      '      <div class="card-sub">支持 Google Trust Services (GTS EAB) / Let\'s Encrypt / ZeroSSL · 到期 &lt; 15 天自动续期失败邮件告警</div>' +
       '    </div>' +
-      '    <button id="btn-issue-cert" class="btn btn-primary btn-sm">申请签发新证书</button>' +
+      '    <div class="btn-row">' +
+      '      <button id="btn-view-acme-logs" class="btn btn-ghost btn-sm" type="button">查看签发日志</button>' +
+      '      <button id="btn-issue-cert" class="btn btn-primary btn-sm" type="button">申请签发新证书</button>' +
+      '    </div>' +
       '  </div>' +
       '  <div class="card-body table-wrap">' +
       '    <table>' +
@@ -370,14 +370,13 @@
       '      <tbody id="certs-table-body"><tr><td colspan="6">加载中...</td></tr></tbody>' +
       '    </table>' +
       '  </div>' +
-      '</div>' +
-      '<div class="card">' +
-      '  <div class="card-header"><h3 class="card-title">证书签发与续期实时日志 (SSE)</h3></div>' +
-      '  <div class="card-body"><pre id="acme-sse-console" class="terminal-box"></pre></div>' +
       '</div>';
 
-    var consoleEl = document.getElementById("acme-sse-console");
-    consoleEl.textContent = acmeLogs.length ? acmeLogs.join("\n") : "等待 acme.sh 任务日志...";
+    document.getElementById("btn-view-acme-logs").addEventListener("click", function () {
+      if (global.VpsApp && global.VpsApp.logDrawer) {
+        global.VpsApp.logDrawer.toggle();
+      }
+    });
     document.getElementById("btn-issue-cert").addEventListener("click", openIssueCertModal);
     await loadCertsAndRender();
   }
@@ -390,24 +389,24 @@
       if (!tbody) return;
       var list = res.certs || [];
       if (list.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" style="color:#64748B;">暂无托管证书，点击右上角「申请签发新证书」。</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">暂无托管证书，点击右上角「申请签发新证书」。</td></tr>';
         return;
       }
       tbody.innerHTML = list.map(function (c) {
         var days = c.days_remaining || 0;
         var pct = Math.max(0, Math.min(100, Math.round((days / 90) * 100)));
-        var barColor = days < 15 ? "#EF4444" : (days < 30 ? "#F59E0B" : "#10B981");
+        var toneCls = days < 15 ? "is-danger" : (days < 30 ? "is-warn" : "is-success");
         var errPill = c.last_renew_error
           ? '<span class="pill pill-red" title="' + api.esc(c.last_renew_error) + '">续期失败</span>'
           : (c.cert_exists ? '<span class="pill pill-green">有效</span>' : '<span class="pill pill-gray">文件缺失</span>');
 
         return '<tr>' +
-          '<td class="mono"><strong>' + api.esc(c.domain) + '</strong>' + ((c.san_domains || []).length ? '<div style="font-size:11.5px;color:#64748B;">SAN: ' + api.esc(c.san_domains.join(", ")) + '</div>' : '') + '</td>' +
+          '<td class="mono"><strong>' + api.esc(c.domain) + '</strong>' + ((c.san_domains || []).length ? '<div style="font-size:11.5px;color:var(--muted);">SAN: ' + api.esc(c.san_domains.join(", ")) + '</div>' : '') + '</td>' +
           '<td><span class="pill pill-blue">' + api.esc(c.ca_provider.toUpperCase()) + '</span> <span class="pill pill-gray">' + api.esc(c.challenge_type.toUpperCase()) + (c.dns_provider ? " · " + api.esc(c.dns_provider) : "") + '</span></td>' +
           '<td class="mono" style="font-size:11.5px;">' + api.esc(c.cert_path) + '</td>' +
-          '<td><div style="font-size:12px;font-weight:600;">' + days + ' 天</div><div style="width:110px;height:6px;background:#E2E8F0;border-radius:999px;overflow:hidden;margin-top:4px;"><div style="width:' + pct + '%;height:100%;background:' + barColor + ';"></div></div></td>' +
-          '<td>' + errPill + (c.last_renew_error ? '<div style="font-size:11px;color:#DC2626;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + api.esc(c.last_renew_error) + '</div>' : '') + '</td>' +
-          '<td><button class="btn btn-ghost btn-sm" data-cact="renew" data-id="' + c.id + '">立即续期</button> <button class="btn btn-danger-outline btn-sm" data-cact="del" data-id="' + c.id + '" data-dom="' + api.esc(c.domain) + '">删除</button></td>' +
+          '<td><div style="font-size:12px;font-weight:600;">' + days + ' 天</div><div class="progress-track" style="width:110px;height:6px;margin-top:4px;"><div class="progress-fill ' + toneCls + '" style="width:' + pct + '%;"></div></div></td>' +
+          '<td>' + errPill + (c.last_renew_error ? '<div style="font-size:11px;color:var(--danger);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + api.esc(c.last_renew_error) + '</div>' : '') + '</td>' +
+          '<td><div class="btn-row"><button type="button" class="btn btn-ghost btn-sm" data-cact="renew" data-id="' + c.id + '">立即续期</button><button type="button" class="btn btn-danger-outline btn-sm" data-cact="del" data-id="' + c.id + '" data-dom="' + api.esc(c.domain) + '">删除</button></div></td>' +
           '</tr>';
       }).join("");
 
@@ -416,11 +415,15 @@
           var id = parseInt(b.getAttribute("data-id"), 10);
           var act = b.getAttribute("data-cact");
           if (act === "renew") {
+            ui.setButtonLoading(b, true, "提交中...");
             try {
               await api.post("/api/certs/" + id + "/renew", {});
-              appendACMELog("renew-" + id, "已提交手动续期任务...");
+              openGlobalAcmeLogs("renew-" + id, "已提交手动续期任务...");
+              api.toast("续期任务已提交，请在任务日志中查看实时进度");
             } catch (err) {
               api.toast(err.message, "error");
+            } finally {
+              if (document.body.contains(b)) ui.setButtonLoading(b, false);
             }
           } else if (act === "del") {
             var dom = b.getAttribute("data-dom");
@@ -454,11 +457,18 @@
       '  <div style="font-weight:600;margin-bottom:8px;">Google Trust Services EAB 一次性绑定 ' + (s.gts_registered ? '<span class="pill pill-green">已绑定</span>' : '') + '</div>' +
       '  <div class="form-grid">' +
       '    <div class="form-group" style="margin-bottom:0;"><label>EAB Key ID</label><input id="ic-eab-kid" type="text" value="' + api.esc(s.gts_eab_kid || "") + '"></div>' +
-      '    <div class="form-group" style="margin-bottom:0;"><label>EAB HMAC Key</label><input id="ic-eab-hmac" type="password" placeholder="' + (s.has_gts_eab_hmac ? "已加密保存（留空保留）" : "输入 HMAC Key") + '"></div>' +
+      '    <div class="form-group" style="margin-bottom:0;"><label>EAB HMAC Key</label>' + ui.secretField({ id: "ic-eab-hmac", copyable: false, placeholder: s.has_gts_eab_hmac ? "已加密保存（留空保留）" : "输入 HMAC Key" }) + '</div>' +
+      '  </div>' +
+      '</div>' +
+      '<div class="gh-notice" style="margin-bottom:12px;">' +
+      '  <strong>验证方式怎么选？</strong>' +
+      '  <div style="margin-top:4px;font-size:12px;line-height:1.55;">' +
+      '    • <strong>HTTP-01（新手推荐）：</strong>域名已直连解析到本机公网 IP 且 80 端口畅通时选此项，无需任何 API 密钥。<br>' +
+      '    • <strong>DNS-01（泛域名 / 套 CDN 必选）：</strong>通过域名服务商 API 自动添加 TXT 解析验证，支持签发 <code>*.example.com</code> 或已开启 Cloudflare 代理的域名。' +
       '  </div>' +
       '</div>' +
       '<div class="form-grid">' +
-      '  <div class="form-group"><label>验证方式</label><select id="ic-challenge"><option value="http01">HTTP-01 (复用 :80 Webroot)</option><option value="dns01">DNS-01 (API 自动解析)</option></select></div>' +
+      '  <div class="form-group"><label>验证方式</label><select id="ic-challenge"><option value="http01">HTTP-01 (复用 :80 Webroot · 无需密钥)</option><option value="dns01">DNS-01 (API 自动解析 · 支持泛域名)</option></select></div>' +
       '  <div class="form-group hidden" id="ic-dns-prov-wrap"><label>DNS 服务商</label><select id="ic-dns-prov"><option value="dns_cf">Cloudflare (dns_cf)</option><option value="dns_ali">阿里云 DNS (dns_ali)</option><option value="dns_dp">DNSPod (dns_dp)</option><option value="dns_aws">AWS Route53 (dns_aws)</option></select></div>' +
       '</div>' +
       '<div id="ic-dns-fields" class="hidden"></div>' +
@@ -480,9 +490,21 @@
     function renderDNSInputs() {
       var prov = document.getElementById("ic-dns-prov").value;
       var defs = DNS_PRESET_FIELDS[prov] || [];
-      document.getElementById("ic-dns-fields").innerHTML = '<div class="form-grid">' + defs.map(function (f) {
-        return '<div class="form-group"><label>' + api.esc(f.label) + '</label><input type="password" class="ic-dns-kv" data-k="' + api.esc(f.key) + '" placeholder="加密存储并通过环境变量安全注入"></div>';
+      document.getElementById("ic-dns-fields").innerHTML = '<div class="form-grid">' + defs.map(function (f, idx) {
+        var inpId = "ic-dns-kv-" + idx;
+        return '<div class="form-group" data-dns-wrap="' + api.esc(f.key) + '">' +
+          '<label>' + api.esc(f.label) + '</label>' +
+          ui.secretField({ id: inpId, copyable: false, placeholder: "加密存储并通过环境变量安全注入" }) +
+          '</div>';
       }).join("") + '</div>';
+
+      defs.forEach(function (f, idx) {
+        var el = document.getElementById("ic-dns-kv-" + idx);
+        if (el) {
+          el.classList.add("ic-dns-kv");
+          el.setAttribute("data-k", f.key);
+        }
+      });
     }
 
     syncCA();
@@ -492,15 +514,18 @@
     document.getElementById("ic-dns-prov").addEventListener("change", renderDNSInputs);
 
     document.getElementById("ic-submit").addEventListener("click", async function () {
+      var btn = document.getElementById("ic-submit");
       var dnsCreds = {};
       document.querySelectorAll(".ic-dns-kv").forEach(function (inp) {
         var v = inp.value.trim();
         if (v) dnsCreds[inp.getAttribute("data-k")] = v;
       });
       var sans = document.getElementById("ic-san").value.split(",").map(function (x) { return x.trim(); }).filter(Boolean);
+      var domVal = document.getElementById("ic-domain").value.trim();
+      ui.setButtonLoading(btn, true, "提交中...");
       try {
         await api.post("/api/certs/issue", {
-          domain: document.getElementById("ic-domain").value.trim(),
+          domain: domVal,
           san_domains: sans,
           ca_provider: document.getElementById("ic-ca").value,
           challenge_type: document.getElementById("ic-challenge").value,
@@ -511,14 +536,197 @@
           gts_eab_hmac_key: document.getElementById("ic-eab-hmac").value.trim(),
           auto_renew: document.getElementById("ic-auto").checked
         });
-        appendACMELog(document.getElementById("ic-domain").value.trim(), "已提交证书签发任务...");
+        openGlobalAcmeLogs(domVal || "acme", "已提交证书签发任务...");
         closeModal();
       } catch (err) {
         api.toast(err.message, "error");
+        ui.setButtonLoading(btn, false);
       }
     });
   }
 
+  // ==================== TAB 3: PANEL 443 MIGRATION ====================
+  async function renderMigrateTab(body) {
+    body.innerHTML = '<div class="card"><div class="card-body">加载面板 443 迁移与自检状态中...</div></div>';
+    try {
+      var settled = await Promise.allSettled([
+        api.get("/api/sites"),
+        api.get("/api/certs"),
+        api.get("/api/system/overview")
+      ]);
+      if (settled[0].status !== "fulfilled") {
+        throw settled[0].reason || new Error("加载站点配置失败");
+      }
+      var res = settled[0].value;
+      var certsRes = settled[1].status === "fulfilled" ? settled[1].value : { certs: [] };
+      var ovRes = settled[2].status === "fulfilled" ? settled[2].value : null;
+
+      sitesData = res;
+      certsData = certsRes;
+      var panel = res.panel || {};
+      var validCerts = (certsRes.certs || []).filter(function (c) { return c && c.cert_exists; });
+      var svcs = (ovRes && Array.isArray(ovRes.services)) ? ovRes.services : [];
+      var caddyInstalled = svcs.some(function (s) {
+        var name = String((s && (s.slug || s.name)) || "").toLowerCase();
+        return name.indexOf("caddy") !== -1 && s.installed;
+      });
+      var hostInfo = (ovRes && ovRes.host) ? ovRes.host : {};
+      var ipv4 = hostInfo.public_ipv4 || "";
+
+      var certOptions = validCerts.map(function (c) {
+        return '<option value="' + api.esc(c.domain) + '">' + api.esc(c.domain) + ' (剩余 ' + c.days_remaining + ' 天)</option>';
+      }).join("");
+
+      body.innerHTML =
+        '<div class="card" style="margin-bottom:16px;">' +
+        '  <div class="card-header" style="flex-wrap:wrap;">' +
+        '    <div>' +
+        '      <h2 class="card-title">面板 443 隐身迁移状态</h2>' +
+        '      <div class="card-sub">将管理后台隐藏到您的 HTTPS 域名下，关闭裸露的临时高位端口，与网站及节点共用 443 端口</div>' +
+        '    </div>' +
+        (panel.migrated_443
+          ? '<span class="pill pill-green">已隐身迁移: ' + api.esc(panel.domain || "") + '</span>'
+          : '<span class="pill pill-amber">当前使用临时高位端口 :' + api.esc(String(panel.port || "-")) + '</span>') +
+        '  </div>' +
+        '  <div class="card-body">' +
+        '    <div class="sites-check-list">' +
+        '      <div class="sites-check-item">' +
+        '        <div>' +
+        '          <div class="sites-check-title">1. Caddy 网页服务已安装</div>' +
+        '          <div class="sites-check-desc">由 Caddy 在本地 8443 端口承接 HTTPS 反向代理并隐藏面板后台路径。</div>' +
+        '        </div>' +
+        '        <div class="btn-row">' +
+        (caddyInstalled
+          ? '<span class="pill pill-green">已安装</span>'
+          : '<span class="pill pill-red">未安装</span><button type="button" id="mig-go-store" class="btn btn-primary btn-xs">前往安装</button>') +
+        '        </div>' +
+        '      </div>' +
+        '      <div class="sites-check-item">' +
+        '        <div>' +
+        '          <div class="sites-check-title">2. 至少有 1 张有效 HTTPS 域名证书</div>' +
+        '          <div class="sites-check-desc">面板需绑定已签发证书的域名，迁移后支持浏览器绿锁访问。</div>' +
+        '        </div>' +
+        '        <div class="btn-row">' +
+        (validCerts.length > 0
+          ? '<span class="pill pill-green">已有 ' + validCerts.length + ' 张可用证书</span>'
+          : '<span class="pill pill-amber">暂无可用证书</span><button type="button" id="mig-go-certs" class="btn btn-primary btn-xs">先去签发证书</button>') +
+        '        </div>' +
+        '      </div>' +
+        '      <div class="sites-check-item">' +
+        '        <div>' +
+        '          <div class="sites-check-title">3. 域名 DNS 解析已指向本机公网 IP</div>' +
+        '          <div class="sites-check-desc">请确保所选域名的 A 记录已指向本机公网 IPv4' + (ipv4 ? '（<code class="mono">' + api.esc(ipv4) + '</code>）' : '') + '，以免关闭临时端口后无法访问。</div>' +
+        '        </div>' +
+        '        <div class="btn-row">' +
+        (ipv4 ? '<button type="button" id="mig-copy-ip" class="btn btn-ghost btn-xs">复制公网 IP</button>' : '') +
+        '          <span class="pill pill-blue">请核对 DNS</span>' +
+        '        </div>' +
+        '      </div>' +
+        '    </div>' +
+        '  </div>' +
+        '</div>' +
+
+        '<div class="card">' +
+        '  <div class="card-header"><h3 class="card-title">绑定域名并切换至 :443 入口</h3></div>' +
+        '  <div class="card-body">' +
+        '    <div class="form-grid" style="align-items:end;">' +
+        '      <div class="form-group" style="margin-bottom:0;">' +
+        '        <label>选择已签发证书的域名</label>' +
+        '        <select id="mig-domain">' + (certOptions || '<option value="">请先在「证书管理」签发域名证书</option>') + '</select>' +
+        '      </div>' +
+        '      <div class="form-group" style="margin-bottom:0;">' +
+        '        <label class="check-row"><input id="mig-close-port" type="checkbox" checked> 迁移后关闭临时高位端口（重启切换至 127.0.0.1 回环）</label>' +
+        '      </div>' +
+        '    </div>' +
+        '    <div class="btn-row" style="margin-top:14px;">' +
+        '      <button id="btn-migrate-panel" class="btn btn-primary btn-sm" type="button" ' + (certOptions ? '' : 'disabled') + '>绑定面板域名并迁移至 :443</button>' +
+        (!certOptions ? '<button id="mig-empty-go-certs" class="btn btn-ghost btn-sm" type="button">先去签发证书</button>' : '') +
+        '    </div>' +
+        '    <div id="mig-result" class="preset-banner hidden" style="margin-top:14px;margin-bottom:0;"></div>' +
+        '  </div>' +
+        '</div>';
+
+      if (panel.migrated_443 && panel.domain) {
+        var curUrl = "https://" + panel.domain + "/";
+        renderMigrateSuccessBox(curUrl, false);
+      }
+
+      var goStoreBtn = document.getElementById("mig-go-store");
+      if (goStoreBtn) {
+        goStoreBtn.addEventListener("click", function () {
+          if (global.VpsApp && global.VpsApp.navigate) global.VpsApp.navigate("store");
+        });
+      }
+      var goCertsBtn = document.getElementById("mig-go-certs");
+      if (goCertsBtn) {
+        goCertsBtn.addEventListener("click", function () { switchSubtab("certs"); });
+      }
+      var emptyGoCerts = document.getElementById("mig-empty-go-certs");
+      if (emptyGoCerts) {
+        emptyGoCerts.addEventListener("click", function () { switchSubtab("certs"); });
+      }
+      var copyIpBtn = document.getElementById("mig-copy-ip");
+      if (copyIpBtn && ipv4) {
+        copyIpBtn.addEventListener("click", function () { api.copyText(ipv4, "已复制公网 IPv4: " + ipv4); });
+      }
+
+      document.getElementById("btn-migrate-panel").addEventListener("click", runPanelMigration);
+    } catch (err) {
+      body.innerHTML = '<div class="card"><div class="card-body" style="color:var(--danger);">加载失败: ' + api.esc(err.message) + '</div></div>';
+    }
+  }
+
+  function renderMigrateSuccessBox(url, justMigrated) {
+    var box = document.getElementById("mig-result");
+    if (!box || !url) return;
+    box.classList.remove("hidden");
+    box.innerHTML =
+      '<div>' +
+      '  <div class="preset-banner-title">' + (justMigrated ? '迁移成功！请使用下方新地址访问控制面板' : '当前面板隐身入口地址') + '</div>' +
+      '  <div class="preset-banner-desc"><a class="mono" href="' + api.esc(url) + '" target="_blank" rel="noopener">' + api.esc(url) + '</a></div>' +
+      '</div>' +
+      '<div class="btn-row">' +
+      '  <button type="button" id="mig-copy-url" class="btn btn-primary btn-sm">一键复制地址</button>' +
+      '  <a class="btn btn-ghost btn-sm" href="' + api.esc(url) + '" target="_blank" rel="noopener">新窗口打开</a>' +
+      '</div>';
+    var copyBtn = document.getElementById("mig-copy-url");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", function () {
+        api.copyText(url, "已复制新面板访问地址");
+      });
+    }
+  }
+
+  async function runPanelMigration() {
+    var domainEl = document.getElementById("mig-domain");
+    var domain = domainEl ? domainEl.value : "";
+    var closePort = document.getElementById("mig-close-port").checked;
+    if (!domain) return;
+
+    var ok = await api.confirm(
+      "确认迁移面板入口",
+      "确定将控制面板绑定至 https://" + domain + "/:443 吗？" + (closePort ? " 迁移后将自动关闭临时高位端口并重启面板。" : ""),
+      { okText: "确认迁移", cancelText: "取消", variant: "primary" }
+    );
+    if (!ok) return;
+
+    var btn = document.getElementById("btn-migrate-panel");
+    ui.setButtonLoading(btn, true, "迁移中...");
+    try {
+      var res = await api.post("/api/sites/migrate-panel", {
+        domain: domain,
+        close_temp_port: closePort
+      });
+      renderMigrateSuccessBox(res.new_url || ("https://" + domain + "/"), true);
+      api.toast("面板已迁移至 :443 域名", "success");
+    } catch (err) {
+      api.toast(err.message, "error");
+    } finally {
+      if (btn && document.body.contains(btn)) ui.setButtonLoading(btn, false);
+    }
+  }
+
+  // ==================== FILE MANAGER MODAL ====================
   function openSiteFilesModal(site) {
     var currentSubdir = "";
     var selectedFiles = [];
@@ -532,7 +740,8 @@
 
     var body =
       '<div class="gh-notice" style="margin-bottom:12px;">' +
-      '  目标站点目录：<code id="sf-root-disp">' + api.esc(site.root_path || ("/var/www/" + site.domain)) + '</code>' +
+      '  <div>目标站点目录：<code id="sf-root-disp">' + api.esc(site.root_path || ("/var/www/" + site.domain)) + '</code></div>' +
+      '  <div style="font-size:12px;margin-top:4px;">安全提示：上传同名文件将会直接覆盖；若压缩包损坏或校验失败，系统会自动回滚并保留原有旧文件。</div>' +
       '</div>' +
       '<div id="sf-dropzone" class="gh-dropzone">' +
       '  <div style="font-weight:600;margin-bottom:4px;">拖拽文件或压缩包到此处，或点击选择</div>' +
@@ -546,7 +755,7 @@
       '</div>' +
       '<div id="sf-prog-wrap" class="hidden" style="margin-top:10px;">' +
       '  <div style="font-size:12px;margin-bottom:4px;">上传进度：<span id="sf-prog-txt">0%</span></div>' +
-      '  <div style="height:6px;background:#eaeef2;border-radius:999px;overflow:hidden;"><div id="sf-prog-bar" style="width:0%;height:100%;background:var(--accent);"></div></div>' +
+      '  <div class="progress-track"><div id="sf-prog-bar" class="progress-fill" style="width:0%;"></div></div>' +
       '</div>' +
       '<div class="btn-row" style="margin-top:12px;margin-bottom:16px;">' +
       '  <button id="sf-upload-btn" class="btn btn-primary btn-sm" type="button">上传并部署到站点目录</button>' +
@@ -667,7 +876,7 @@
       var progWrap = document.getElementById("sf-prog-wrap");
       var progBar = document.getElementById("sf-prog-bar");
       var progTxt = document.getElementById("sf-prog-txt");
-      btn.disabled = true;
+      ui.setButtonLoading(btn, true, "上传部署中...");
       progWrap.classList.remove("hidden");
       progBar.style.width = "0%";
       progTxt.textContent = "0%";
@@ -685,7 +894,7 @@
       } catch (err) {
         api.toast("上传部署失败: " + err.message, "error");
       } finally {
-        btn.disabled = false;
+        ui.setButtonLoading(btn, false);
       }
     });
 

@@ -11,7 +11,7 @@
   <div id="auth-view" class="auth-shell hidden">
     <div class="auth-card">
       <div class="auth-brand">
-        <div class="brand-mark">VH</div>
+        <div class="brand-mark lg">VH</div>
         <div>
           <div class="brand-title">VPS Hub</div>
           <div class="brand-sub">Cloud Control Plane · ARM64 / AMD64</div>
@@ -51,65 +51,174 @@
     </div>
   </div>
 
-  <!-- 主控制台（严格 1200px 居中容器） -->
+  <!-- 主控制台：左侧边栏 + 顶部精简栏 + 主内容区 -->
   <div id="app-view" class="app-shell hidden">
-    <header class="topbar">
-      <div class="container topbar-inner">
-        <div class="topbar-left">
-          <div class="brand-inline" id="nav-brand">
-            <span class="brand-mark sm">VH</span>
-            <span class="brand-name">VPS Hub</span>
-            <span id="host-arch-badge" class="pill pill-blue">--</span>
-          </div>
-          <nav class="topnav" id="main-nav">
-            <button class="nav-item active" data-tab="store">软件商店</button>
-            <button class="nav-item" data-tab="sites">网站管理</button>
-            <button class="nav-item" data-tab="nodes">节点管理</button>
-            <button class="nav-item" data-tab="firewall">防火墙管理</button>
-            <button class="nav-item" data-tab="keepalive">网站保活</button>
-            <button class="nav-item" data-tab="backup">备份还原</button>
-          </nav>
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <aside id="app-sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-header" id="nav-brand">
+        <span class="brand-mark sm">VH</span>
+        <div class="sidebar-brand-meta">
+          <span class="brand-name">VPS Hub</span>
+          <span id="host-arch-badge" class="pill pill-blue">--</span>
         </div>
-        <div class="topbar-right">
-          <span id="current-user-pill" class="user-pill">admin</span>
-          <button id="btn-open-settings" class="btn btn-ghost btn-sm" title="系统设置">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      </div>
+
+      <nav class="sidebar-nav" id="main-nav">
+        <div class="nav-group">
+          <div class="nav-group-label">总览</div>
+          <button type="button" class="nav-item" data-tab="dashboard">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="9" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="5" rx="1.5"></rect>
+              <rect x="14" y="12" width="7" height="9" rx="1.5"></rect>
+              <rect x="3" y="16" width="7" height="5" rx="1.5"></rect>
+            </svg>
+            <span>概览首页</span>
+          </button>
+          <button type="button" class="nav-item active" data-tab="store">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path>
+              <path d="m3.3 7 8.7 5 8.7-5"></path>
+              <path d="M12 22V12"></path>
+            </svg>
+            <span>软件商店</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">核心业务</div>
+          <button type="button" class="nav-item" data-tab="nodes">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="5" r="2.5"></circle>
+              <circle cx="5" cy="19" r="2.5"></circle>
+              <circle cx="19" cy="19" r="2.5"></circle>
+              <path d="M10.5 7.2 6.5 16.8"></path>
+              <path d="M13.5 7.2 17.5 16.8"></path>
+              <path d="M7.5 19h9"></path>
+            </svg>
+            <span>节点管理</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="sites">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M3.6 9h16.8"></path>
+              <path d="M3.6 15h16.8"></path>
+              <path d="M12 3a14 14 0 0 0 0 18"></path>
+              <path d="M12 3a14 14 0 0 1 0 18"></path>
+            </svg>
+            <span>网站与证书</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="keepalive">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 12h-4l-3 7-4-14-3 7H2"></path>
+            </svg>
+            <span>网站保活</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">安全运维</div>
+          <button type="button" class="nav-item" data-tab="firewall">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
+            </svg>
+            <span>防火墙与流量</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="backup">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"></path>
+              <path d="M12 12v9"></path>
+              <path d="m8 17 4 4 4-4"></path>
+            </svg>
+            <span>备份与还原</span>
+          </button>
+          <button type="button" id="btn-open-settings" class="nav-item" data-tab="settings">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
             </svg>
-            系统设置
+            <span>系统设置</span>
           </button>
-          <button id="btn-logout" class="btn btn-danger-outline btn-sm">退出登录</button>
+        </div>
+      </nav>
+    </aside>
+
+    <div class="app-workspace">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="topbar-left">
+            <button type="button" id="btn-mobile-menu" class="btn btn-ghost btn-sm mobile-menu-btn" aria-label="打开菜单" aria-expanded="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <line x1="3" y1="6" x2="21" y2="6"></line>
+                <line x1="3" y1="12" x2="21" y2="12"></line>
+                <line x1="3" y1="18" x2="21" y2="18"></line>
+              </svg>
+            </button>
+            <h1 id="topbar-page-title" class="topbar-title">软件商店</h1>
+          </div>
+
+          <div class="topbar-right">
+            <button type="button" id="topbar-ip-pill" class="ip-pill mono" data-ip="" title="点击复制公网 IPv4">
+              <span class="ip-pill-label">IP</span>
+              <span id="topbar-ip-text">--</span>
+            </button>
+
+            <button type="button" id="btn-toggle-logs" class="btn btn-ghost btn-sm log-toggle-btn" aria-expanded="false" title="查看实时任务日志">
+              <span id="log-running-dot" class="log-dot hidden" aria-hidden="true"></span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 17 10 11 4 5"></polyline>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+              <span class="hide-xs">任务日志</span>
+            </button>
+
+            <button type="button" id="btn-theme-toggle" class="btn btn-ghost btn-sm theme-toggle-btn" title="切换亮/暗色主题" aria-label="切换亮/暗色主题">
+              <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2"></path>
+                <path d="M12 20v2"></path>
+                <path d="m4.93 4.93 1.41 1.41"></path>
+                <path d="m17.66 17.66 1.41 1.41"></path>
+                <path d="M2 12h2"></path>
+                <path d="M20 12h2"></path>
+                <path d="m6.34 17.66-1.41 1.41"></path>
+                <path d="m19.07 4.93-1.41 1.41"></path>
+              </svg>
+              <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+              </svg>
+            </button>
+
+            <span id="current-user-pill" class="user-pill">admin</span>
+            <button type="button" id="btn-logout" class="btn btn-danger-outline btn-sm">退出登录</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <div class="content-container">
+          <!-- 动态模块内容区 -->
+          <section id="module-container"></section>
+        </div>
+      </main>
+    </div>
+
+    <!-- 全局可折叠实时任务日志抽屉 -->
+    <aside id="global-log-drawer" class="log-drawer hidden" aria-label="实时任务日志">
+      <div class="log-drawer-header">
+        <div class="log-drawer-title-group">
+          <span class="log-drawer-title">实时任务日志</span>
+          <span id="global-log-status" class="pill pill-gray">空闲</span>
+        </div>
+        <div class="log-drawer-actions">
+          <button type="button" id="btn-log-clear" class="btn btn-ghost btn-xs">清空</button>
+          <button type="button" id="btn-log-copy" class="btn btn-ghost btn-xs">复制</button>
+          <button type="button" id="btn-log-close" class="btn btn-ghost btn-xs">关闭</button>
         </div>
       </div>
-    </header>
-
-    <main class="container main-content">
-      <!-- 实时主机与底座状态条 -->
-      <section class="overview-strip card" id="overview-strip">
-        <div class="overview-grid">
-          <div class="stat-cell">
-            <div class="stat-label">主机 / 系统</div>
-            <div class="stat-val" id="ov-host">加载中...</div>
-          </div>
-          <div class="stat-cell">
-            <div class="stat-label">内存 / Swap</div>
-            <div class="stat-val" id="ov-mem">--</div>
-          </div>
-          <div class="stat-cell">
-            <div class="stat-label">公网 IPv4 / IPv6</div>
-            <div class="stat-val mono" id="ov-ip">--</div>
-          </div>
-          <div class="stat-cell">
-            <div class="stat-label">核心底座状态</div>
-            <div class="stat-services" id="ov-services">--</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 动态模块内容区 -->
-      <section id="module-container"></section>
-    </main>
+      <pre id="global-log-body" class="log-drawer-body terminal-box"></pre>
+    </aside>
   </div>
 
   <!-- 通用二次确认弹窗 -->
@@ -132,6 +241,7 @@
 
   <script src="assets/js/api.js"></script>
   <script src="assets/js/ui.js"></script>
+  <script src="assets/js/modules/dashboard.js"></script>
   <script src="assets/js/modules/store.js"></script>
   <script src="assets/js/modules/sites.js"></script>
   <script src="assets/js/modules/nodes.js"></script>

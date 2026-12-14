@@ -3,25 +3,59 @@
 
   var api = global.VpsApi;
   var ui = global.VpsUI;
-  var kaLogs = [];
   var templatesCache = [];
   var sitesCache = [];
 
-  function appendKALog(topic, msg) {
-    var ts = new Date().toLocaleTimeString();
-    kaLogs.push("[" + ts + "] [" + topic + "] " + msg);
-    if (kaLogs.length > 250) kaLogs = kaLogs.slice(kaLogs.length - 250);
-    var box = document.getElementById("ka-sse-console");
-    if (box) {
-      box.textContent = kaLogs.join("\n");
-      box.scrollTop = box.scrollHeight;
+  function openGlobalKALogs(topic, msg) {
+    if (global.VpsApp && global.VpsApp.logDrawer) {
+      if (msg) {
+        global.VpsApp.logDrawer.setRunning(true, "网站保活测试中");
+        global.VpsApp.logDrawer.append(topic || "keepalive", msg);
+      }
+      global.VpsApp.logDrawer.open();
     }
   }
 
-  window.addEventListener("vpshub:keepalive_log", function (e) {
-    var d = e.detail || {};
-    appendKALog(d.topic || "keepalive", d.message || "");
-  });
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function formatCronLocalHint(expr) {
+    var parts = String(expr || "").trim().split(/\s+/);
+    if (parts.length !== 5) {
+      return "请输入标准 5 段 Cron 表达式（分 时 日 月 周），例如 15 3 */3 * *";
+    }
+    var minPart = parts[0];
+    var hourPart = parts[1];
+    var domPart = parts[2];
+    var dowPart = parts[4];
+
+    if (!/^\d+$/.test(minPart) || !/^\d+$/.test(hourPart)) {
+      return "服务器基于 UTC 时区调度；当前时间段包含通配/步长表达式，将按 UTC 匹配触发。";
+    }
+    var m = parseInt(minPart, 10);
+    var h = parseInt(hourPart, 10);
+    if (m < 0 || m > 59 || h < 0 || h > 23) {
+      return "分钟需在 0-59、小时需在 0-23 之间。";
+    }
+
+    var utcRef = new Date(Date.UTC(2026, 0, 15, h, m, 0));
+    var localH = pad2(utcRef.getHours());
+    var localM = pad2(utcRef.getMinutes());
+    var dayDiff = utcRef.getDate() - 15;
+    var dayShift = dayDiff > 0 ? "（次日）" : (dayDiff < 0 ? "（前一日）" : "");
+    var offsetMin = -utcRef.getTimezoneOffset();
+    var offsetSign = offsetMin >= 0 ? "+" : "-";
+    var absMin = Math.abs(offsetMin);
+    var tzLabel = "UTC" + offsetSign + (absMin % 60 === 0 ? String(absMin / 60) : (Math.floor(absMin / 60) + ":" + pad2(absMin % 60)));
+
+    var freq = "按指定日期";
+    if (domPart === "*" && dowPart === "*") freq = "每天";
+    else if (domPart.indexOf("*/") === 0 && dowPart === "*") freq = "每 " + domPart.slice(2) + " 天";
+    else if (domPart === "*" && dowPart !== "*") freq = "每周（周 " + dowPart + "）";
+
+    return "对应浏览器本地时间（" + tzLabel + "）：" + freq + " " + localH + ":" + localM + dayShift + "（UTC 原值 " + pad2(h) + ":" + pad2(m) + "）";
+  }
 
   window.addEventListener("vpshub:keepalive_done", function (e) {
     var d = e.detail || {};
@@ -43,7 +77,10 @@
       '      <h2 class="card-title">网站保活引擎 (Rod 原生 CDP · 拟人随机浏览)</h2>' +
       '      <div class="card-sub">支持自定义随机停留时长、平滑滚屏与鼠标移动、按天随机偏移或 Cron 定时 · 故障自动截屏告警</div>' +
       '    </div>' +
-      '    <button id="ka-btn-add" class="btn btn-primary btn-sm" type="button">添加保活站点</button>' +
+      '    <div class="btn-row">' +
+      '      <button id="ka-btn-logs" class="btn btn-ghost btn-sm" type="button">查看实时日志</button>' +
+      '      <button id="ka-btn-add" class="btn btn-primary btn-sm" type="button">添加保活站点</button>' +
+      '    </div>' +
       '  </div>' +
       '  <div class="card-body table-wrap">' +
       '    <table>' +
@@ -52,21 +89,21 @@
       '    </table>' +
       '  </div>' +
       '</div>' +
-      '<div class="grid-2">' +
-      '  <div class="card">' +
-      '    <div class="card-header"><h3 class="card-title">实时调试日志 (SSE)</h3></div>' +
-      '    <div class="card-body"><pre id="ka-sse-console" class="terminal-box"></pre></div>' +
+      '<div class="card">' +
+      '  <div class="card-header">' +
+      '    <div><h3 class="card-title">最近执行流水与故障截图</h3><div class="card-sub">记录每次自动/手动保活的执行阶段与失败全页截图</div></div>' +
       '  </div>' +
-      '  <div class="card">' +
-      '    <div class="card-header"><h3 class="card-title">最近执行流水与故障截图</h3></div>' +
-      '    <div class="card-body table-wrap" style="max-height:300px;overflow-y:auto;">' +
-      '      <table><thead><tr><th>站点</th><th>触发</th><th>阶段 / 浏览统计</th><th>状态</th><th>截图</th></tr></thead><tbody id="ka-logs-tbody"></tbody></table>' +
-      '    </div>' +
+      '  <div class="card-body table-wrap" style="max-height:360px;overflow-y:auto;">' +
+      '    <table><thead><tr><th>站点</th><th>触发</th><th>阶段 / 浏览统计</th><th>状态</th><th>截图</th></tr></thead><tbody id="ka-logs-tbody"></tbody></table>' +
       '  </div>' +
       '</div>' +
       '<div id="ka-modal-host"></div>';
 
-    document.getElementById("ka-sse-console").textContent = kaLogs.length ? kaLogs.join("\n") : "等待保活执行日志...";
+    document.getElementById("ka-btn-logs").addEventListener("click", function () {
+      if (global.VpsApp && global.VpsApp.logDrawer) {
+        global.VpsApp.logDrawer.toggle();
+      }
+    });
     document.getElementById("ka-btn-add").addEventListener("click", function () { openSiteModal(null); });
     await loadKeepaliveData();
   }
@@ -82,16 +119,17 @@
       if (banner) {
         if (!st.chromium_installed) {
           banner.innerHTML =
-            '<div class="gh-notice" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">' +
-            '  <div><strong>未检测到宿主机 Chromium：</strong>请先前往「软件商店」检测 2 GB 内存+Swap 门禁并一键安装网站保活引擎。</div>' +
+            '<div class="gh-notice dash-alert-row" style="margin-bottom:16px;">' +
+            '  <div class="dash-alert-text"><strong>未检测到宿主机 Chromium：</strong>请先前往「软件商店」检测 2 GB 内存+Swap 门禁并一键安装网站保活引擎。</div>' +
             '  <button id="ka-go-store" class="btn btn-primary btn-sm" type="button">前往软件商店安装</button>' +
             '</div>';
           document.getElementById("ka-go-store").addEventListener("click", function () {
-            var storeBtn = document.querySelector('#main-nav .nav-item[data-tab="store"]');
-            if (storeBtn) storeBtn.click();
+            if (global.VpsApp && typeof global.VpsApp.navigate === "function") {
+              global.VpsApp.navigate("store");
+            }
           });
         } else if (st.paused) {
-          banner.innerHTML = '<div class="alert alert-danger">当前月流量熔断已触发，网站保活定时调度处于暂停状态（不影响手动测试）。</div>';
+          banner.innerHTML = '<div class="alert alert-danger" style="margin-bottom:16px;">当前月流量熔断已触发，网站保活定时调度处于暂停状态（不影响手动测试）。</div>';
         } else {
           banner.innerHTML = "";
         }
@@ -115,20 +153,26 @@
               '<td>' + s.consecutive_failures + '</td>' +
               '<td style="font-size:12px;">' + (s.next_run_at ? api.esc(new Date(s.next_run_at).toLocaleString()) : "暂停待人工") + '</td>' +
               '<td><span class="pill ' + stCls + '">' + api.esc(s.last_status) + '</span></td>' +
-              '<td>' +
-              '  <button class="btn btn-primary btn-xs ka-test" data-id="' + s.id + '">测试</button> ' +
-              '  <button class="btn btn-ghost btn-xs ka-edit" data-id="' + s.id + '">编辑</button> ' +
-              '  <button class="btn btn-danger-outline btn-xs ka-del" data-id="' + s.id + '" data-name="' + api.esc(s.name) + '">删</button>' +
-              '</td></tr>';
+              '<td><div class="btn-row">' +
+              '  <button type="button" class="btn btn-primary btn-xs ka-test" data-id="' + s.id + '">测试</button>' +
+              '  <button type="button" class="btn btn-ghost btn-xs ka-edit" data-id="' + s.id + '">编辑</button>' +
+              '  <button type="button" class="btn btn-danger-outline btn-xs ka-del" data-id="' + s.id + '" data-name="' + api.esc(s.name) + '">删</button>' +
+              '</div></td></tr>';
           }).join("");
 
           tb.querySelectorAll(".ka-test").forEach(function (b) {
             b.addEventListener("click", async function () {
               var id = b.getAttribute("data-id");
+              ui.setButtonLoading(b, true, "...");
               try {
                 await api.post("/api/keepalive/sites/" + id + "/test", {});
-                appendKALog("site-" + id, "已触发手动测试（不影响原定调度时间）...");
-              } catch (err) { api.toast(err.message, "error"); }
+                openGlobalKALogs("site-" + id, "已触发手动保活测试（不影响原定调度时间）...");
+                api.toast("已触发手动测试，请在实时日志抽屉查看详情");
+              } catch (err) {
+                api.toast(err.message, "error");
+              } finally {
+                if (document.body.contains(b)) ui.setButtonLoading(b, false);
+              }
             });
           });
           tb.querySelectorAll(".ka-edit").forEach(function (b) {
@@ -142,8 +186,14 @@
             b.addEventListener("click", async function () {
               var ok = await api.confirm("删除保活站点", "确定删除 " + b.getAttribute("data-name") + " 及其历史日志吗？");
               if (!ok) return;
-              await api.del("/api/keepalive/sites/" + b.getAttribute("data-id"));
-              loadKeepaliveData();
+              ui.setButtonLoading(b, true, "...");
+              try {
+                await api.del("/api/keepalive/sites/" + b.getAttribute("data-id"));
+                loadKeepaliveData();
+              } catch (err) {
+                api.toast(err.message, "error");
+                if (document.body.contains(b)) ui.setButtonLoading(b, false);
+              }
             });
           });
         }
@@ -154,7 +204,7 @@
         var logs = logsRes.logs || [];
         ltb.innerHTML = logs.map(function (l) {
           var shotBtn = l.has_screenshot
-            ? '<button class="btn btn-ghost btn-xs ka-shot" data-id="' + l.id + '">查看</button>'
+            ? '<button type="button" class="btn btn-ghost btn-xs ka-shot" data-id="' + l.id + '">查看</button>'
             : '-';
           return '<tr>' +
             '<td>#' + l.site_id + '</td>' +
@@ -204,7 +254,7 @@
       '</div>' +
       '<div class="secret-box">' +
       '  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
-      '    <strong>拟人随机浏览停留时间（秒） ' + ui.tip("拟人随机浏览", "作用：登录成功后在该区间内随机选择停留秒数，执行平滑滚屏与分段鼠标移动。网速/资源：仅单 Chromium 只读浏览并拦截高危写请求。隐蔽性：随机停留与真实轨迹能大幅降低机器人风控概率。") + '</strong>' +
+      '    <strong>拟人随机浏览停留时间（秒） ' + ui.tip("拟人随机浏览", "登录成功后在该区间内随机选择停留秒数，执行平滑滚屏与分段鼠标移动，大幅降低机器人风控概率。") + '</strong>' +
       '    <div class="btn-row">' +
       '      <button type="button" class="btn btn-ghost btn-xs ka-bpreset" data-min="8" data-max="25">快速 8-25 秒</button>' +
       '      <button type="button" class="btn btn-ghost btn-xs ka-bpreset" data-min="15" data-max="45">标准 15-45 秒</button>' +
@@ -223,24 +273,24 @@
       '  </div>' +
       '  <div id="ka-sched-interval" class="form-grid">' +
       '    <div class="form-group" style="margin-bottom:0;"><label>保活周期 (天)</label><input id="ka-days" type="number" min="1" value="' + (s.interval_days || 7) + '"></div>' +
-      '    <div class="form-group" style="margin-bottom:0;"><label>随机偏移抖动 (0-24 小时) ' + ui.tip("间隔随机抖动", "作用：每次成功后在基准周期上随机加减 0~N 小时（默认 6h）。隐蔽性：防止固定时间规律访问暴露自动化脚本。") + '</label><input id="ka-jitter" type="number" min="0" max="24" value="' + (s.interval_jitter_hours != null ? s.interval_jitter_hours : 6) + '"></div>' +
+      '    <div class="form-group" style="margin-bottom:0;"><label>随机偏移抖动 (0-24 小时) ' + ui.tip("间隔随机抖动", "每次成功后在基准周期上随机加减 0~N 小时（默认 6h）。") + '</label><input id="ka-jitter" type="number" min="0" max="24" value="' + (s.interval_jitter_hours != null ? s.interval_jitter_hours : 6) + '"></div>' +
       '  </div>' +
       '  <div id="ka-sched-cron" class="hidden">' +
-      '    <div class="form-group"><label>5 段 Cron 表达式 (UTC) ' + ui.tip("Cron 定时表达式", "格式：分 时 日 月 周，按服务器 UTC 时间调度（北京时间 = UTC + 8 小时）。") + '</label><input id="ka-cron" class="mono" type="text" placeholder="15 3 */3 * *" value="' + api.esc(s.cron_expr || "15 3 */7 * *") + '"></div>' +
+      '    <div class="form-group"><label>5 段 Cron 表达式 (UTC) ' + ui.tip("Cron 定时表达式", "格式：分 时 日 月 周，按服务器 UTC 时间调度。") + '</label><input id="ka-cron" class="mono" type="text" placeholder="15 3 */3 * *" value="' + api.esc(s.cron_expr || "15 3 */7 * *") + '"></div>' +
       '    <div class="btn-row" style="margin-bottom:6px;">' +
       '      <button type="button" class="btn btn-ghost btn-xs ka-cpreset" data-cron="15 3 * * *">每天 03:15 UTC</button>' +
       '      <button type="button" class="btn btn-ghost btn-xs ka-cpreset" data-cron="20 4 */3 * *">每 3 天</button>' +
       '      <button type="button" class="btn btn-ghost btn-xs ka-cpreset" data-cron="30 3 * * 1">每周一</button>' +
       '      <button type="button" class="btn btn-ghost btn-xs ka-cpreset" data-cron="10 3 1,15 * *">每两周</button>' +
       '    </div>' +
-      '    <div class="form-hint">服务器调度基于 UTC 时区（北京时间 = UTC + 8 小时），保存后将自动计算下次执行时间。</div>' +
+      '    <div id="ka-cron-local-hint" class="form-hint" style="color:var(--accent);font-weight:500;"></div>' +
       '  </div>' +
       '</div>' +
-      '<details class="gh-details">' +
+      '<details class="advanced-fold">' +
       '  <summary>高级配置（自定义选择器、2FA TOTP、登录成功标志、代理与验证码服务）</summary>' +
-      '  <div class="gh-details-body">' +
+      '  <div class="advanced-fold-body">' +
       '    <div class="form-grid">' +
-      '      <div class="form-group"><label>成功 URL 关键词 (AND) ' + ui.tip("登录成功 URL 关键词", "登录后当前网址必须包含该片段，留空仅当同时不配选择器时会拒绝通过。") + '</label><input id="ka-ok-url" type="text" placeholder="/panel" value="' + api.esc(s.success_url_keyword || "") + '"></div>' +
+      '      <div class="form-group"><label>成功 URL 关键词 (AND) ' + ui.tip("登录成功 URL 关键词", "登录后当前网址必须包含该片段。") + '</label><input id="ka-ok-url" type="text" placeholder="/panel" value="' + api.esc(s.success_url_keyword || "") + '"></div>' +
       '      <div class="form-group"><label>成功 DOM 选择器 (AND) ' + ui.tip("登录成功页面元素", "登录后页面必须存在该 CSS 元素（如 .dashboard）。") + '</label><input id="ka-ok-sel" type="text" placeholder=".dashboard" value="' + api.esc(s.success_selector || "") + '"></div>' +
       '      <div class="form-group"><label>TOTP 2FA 密钥 ' + (s.has_totp_secret ? '<span class="pill pill-green">已保存</span>' : '') + '</label>' + ui.secretField({ id: "ka-totp", copyable: false, placeholder: "可选 Base32 密钥" }) + '</div>' +
       '      <div class="form-group"><label>2FA 独立提交按钮选择器</label><input id="ka-totp-btn" type="text" value="' + api.esc(s.totp_submit_selector || "") + '"></div>' +
@@ -266,13 +316,23 @@
     document.getElementById("ka-cprov").value = s.captcha_provider || "none";
     document.getElementById("ka-sched-mode").value = s.schedule_mode || "interval";
 
+    var cronInput = document.getElementById("ka-cron");
+    var cronHintEl = document.getElementById("ka-cron-local-hint");
+    function updateCronHint() {
+      if (cronHintEl && cronInput) {
+        cronHintEl.textContent = formatCronLocalHint(cronInput.value);
+      }
+    }
+
     function syncSchedMode() {
       var isCron = document.getElementById("ka-sched-mode").value === "cron";
       document.getElementById("ka-sched-interval").classList.toggle("hidden", isCron);
       document.getElementById("ka-sched-cron").classList.toggle("hidden", !isCron);
+      if (isCron) updateCronHint();
     }
     syncSchedMode();
     document.getElementById("ka-sched-mode").addEventListener("change", syncSchedMode);
+    cronInput.addEventListener("input", updateCronHint);
 
     document.querySelectorAll(".ka-bpreset").forEach(function (b) {
       b.addEventListener("click", function () {
@@ -282,7 +342,8 @@
     });
     document.querySelectorAll(".ka-cpreset").forEach(function (b) {
       b.addEventListener("click", function () {
-        document.getElementById("ka-cron").value = b.getAttribute("data-cron");
+        cronInput.value = b.getAttribute("data-cron");
+        updateCronHint();
       });
     });
 
@@ -305,6 +366,7 @@
     });
 
     document.getElementById("ka-save-btn").addEventListener("click", async function () {
+      var btn = document.getElementById("ka-save-btn");
       var payload = {
         name: document.getElementById("ka-name").value.trim(),
         template: document.getElementById("ka-tpl").value,
@@ -325,7 +387,7 @@
         schedule_mode: document.getElementById("ka-sched-mode").value,
         interval_days: parseInt(document.getElementById("ka-days").value, 10) || 7,
         interval_jitter_hours: parseInt(document.getElementById("ka-jitter").value, 10) || 0,
-        cron_expr: document.getElementById("ka-cron").value.trim(),
+        cron_expr: cronInput.value.trim(),
         enabled: document.getElementById("ka-en").checked,
         extra_selectors: {
           two_step: document.getElementById("ka-twostep").checked,
@@ -335,6 +397,7 @@
           next_button_selector: document.getElementById("ka-sel-sub").value.trim()
         }
       };
+      ui.setButtonLoading(btn, true, "保存中...");
       try {
         if (isEdit) {
           await api.put("/api/keepalive/sites/" + s.id, payload);
@@ -344,7 +407,10 @@
         api.toast("保活站点已加密保存", "success");
         ui.closeModal("ka-modal-host");
         loadKeepaliveData();
-      } catch (err) { api.toast(err.message, "error"); }
+      } catch (err) {
+        api.toast(err.message, "error");
+        ui.setButtonLoading(btn, false);
+      }
     });
   }
 

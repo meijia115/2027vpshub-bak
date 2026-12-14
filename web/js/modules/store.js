@@ -4,10 +4,12 @@
   var api = global.VpsApi;
   var ui = global.VpsUI;
   var currentCategory = "all";
+  var searchQuery = "";
   var packagesCache = [];
   var updatesMap = {};
   var selectedSlugs = {};
-  var logLines = [];
+  var panelMigrated443 = false;
+  var menuDelegatesBound = false;
 
   var CATEGORY_LABELS = {
     all: "全部软件",
@@ -18,23 +20,41 @@
     automation: "自动化工具"
   };
 
-  function appendLogLine(topic, msg) {
-    var ts = new Date().toLocaleTimeString();
-    logLines.push("[" + ts + "] [" + topic + "] " + msg);
-    if (logLines.length > 300) {
-      logLines = logLines.slice(logLines.length - 300);
-    }
-    var box = document.getElementById("store-sse-console");
-    if (box) {
-      box.textContent = logLines.join("\n");
-      box.scrollTop = box.scrollHeight;
+  function openGlobalLogs(source, line) {
+    if (global.VpsApp && global.VpsApp.logDrawer) {
+      if (line) {
+        global.VpsApp.logDrawer.setRunning(true, "软件任务执行中");
+        global.VpsApp.logDrawer.append(source || "store", line);
+      }
+      global.VpsApp.logDrawer.open();
     }
   }
 
-  window.addEventListener("vpshub:appstore_log", function (e) {
-    var d = e.detail || {};
-    appendLogLine(d.topic || "task", d.message || "");
-  });
+  function closeAllActionMenus(exceptMenu) {
+    document.querySelectorAll("#store-grid .action-menu.open").forEach(function (m) {
+      if (m !== exceptMenu) {
+        m.classList.remove("open");
+        var trig = m.querySelector(".action-menu-trigger");
+        if (trig) trig.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+
+  function ensureMenuDelegates() {
+    if (menuDelegatesBound) return;
+    menuDelegatesBound = true;
+    document.addEventListener("click", function (ev) {
+      var menu = ev.target && ev.target.closest ? ev.target.closest("#store-grid .action-menu") : null;
+      if (!menu) {
+        closeAllActionMenus(null);
+      }
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        closeAllActionMenus(null);
+      }
+    });
+  }
 
   window.addEventListener("vpshub:appstore_done", function (e) {
     var d = e.detail || {};
@@ -52,38 +72,36 @@
   });
 
   async function renderStore(container) {
+    ensureMenuDelegates();
+
     container.innerHTML =
       '<div class="card" style="margin-bottom:16px;">' +
       '  <div class="card-header" style="flex-wrap:wrap;">' +
       '    <div>' +
       '      <h2 class="card-title">软件商店 & Release Registry</h2>' +
-      '      <div class="card-sub" id="store-snap-meta">双轨源：默认优先拉取 meijia115/2027vpshub (deps-snapshot-v1) 快照并校验 SHA-256</div>' +
+      '      <div class="card-sub" id="store-snap-meta">双轨源：默认优先拉取仓库快照并校验 SHA-256</div>' +
       '    </div>' +
       '    <div class="btn-row" style="flex-wrap:wrap;">' +
-      '      <button id="btn-store-batch" class="btn btn-primary btn-sm">批量安装所选 (<span id="batch-count">0</span>)</button>' +
-      '      <button id="btn-store-updates" class="btn btn-ghost btn-sm">检查上游更新</button>' +
-      '      <button id="btn-store-refresh" class="btn btn-ghost btn-sm">刷新快照清单</button>' +
+      '      <button id="btn-store-batch" class="btn btn-primary btn-sm" type="button">批量安装所选 (<span id="batch-count">0</span>)</button>' +
+      '      <button id="btn-store-updates" class="btn btn-ghost btn-sm" type="button">检查上游更新</button>' +
+      '      <button id="btn-store-refresh" class="btn btn-ghost btn-sm" type="button">刷新快照清单</button>' +
+      '      <button id="btn-store-logs" class="btn btn-ghost btn-sm" type="button">任务日志</button>' +
       '    </div>' +
       '  </div>' +
-      '  <div class="card-body" style="padding:12px 20px;">' +
+      '  <div class="card-body store-filter-bar">' +
       '    <div class="subtabs" id="store-cats" style="margin-bottom:0;"></div>' +
+      '    <div class="store-search-wrap">' +
+      '      <input id="store-search" type="search" value="' + api.esc(searchQuery) + '" placeholder="搜索软件名称、标识或功能..." aria-label="搜索软件包">' +
+      '    </div>' +
       '  </div>' +
       '</div>' +
       '<div id="store-grid" class="grid-2"></div>' +
-      '<div class="card" style="margin-top:18px;">' +
-      '  <div class="card-header">' +
-      '    <div><h3 class="card-title">实时安装与任务流 (SSE)</h3><div class="card-sub">安装进度、SHA-256 校验与系统输出实时推送</div></div>' +
-      '    <button id="btn-clear-sse" class="btn btn-ghost btn-sm">清空日志</button>' +
-      '  </div>' +
-      '  <div class="card-body">' +
-      '    <pre id="store-sse-console" class="terminal-box"></pre>' +
-      '  </div>' +
-      '</div>' +
       '<div id="store-modal-host"></div>';
 
     var catsEl = document.getElementById("store-cats");
     Object.keys(CATEGORY_LABELS).forEach(function (cat) {
       var btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "subtab-btn" + (currentCategory === cat ? " active" : "");
       btn.textContent = CATEGORY_LABELS[cat];
       btn.addEventListener("click", function () {
@@ -96,29 +114,53 @@
       catsEl.appendChild(btn);
     });
 
-    var consoleEl = document.getElementById("store-sse-console");
-    consoleEl.textContent = logLines.length ? logLines.join("\n") : "等待任务日志...";
-
-    document.getElementById("btn-clear-sse").addEventListener("click", function () {
-      logLines = [];
-      consoleEl.textContent = "等待任务日志...";
+    var searchEl = document.getElementById("store-search");
+    searchEl.addEventListener("input", function () {
+      searchQuery = searchEl.value.trim().toLowerCase();
+      renderGrid();
     });
-    document.getElementById("btn-store-refresh").addEventListener("click", function () {
-      loadPackages(true);
+
+    document.getElementById("btn-store-refresh").addEventListener("click", async function () {
+      var btn = document.getElementById("btn-store-refresh");
+      ui.setButtonLoading(btn, true, "刷新中...");
+      try {
+        await loadPackages(true);
+      } finally {
+        ui.setButtonLoading(btn, false);
+      }
     });
     document.getElementById("btn-store-updates").addEventListener("click", checkUpdates);
     document.getElementById("btn-store-batch").addEventListener("click", runBatchInstall);
+    document.getElementById("btn-store-logs").addEventListener("click", function () {
+      if (global.VpsApp && global.VpsApp.logDrawer) {
+        global.VpsApp.logDrawer.toggle();
+      }
+    });
 
     await loadPackages(false);
   }
 
   async function loadPackages(refresh) {
     try {
-      var res = await api.get("/api/appstore/packages" + (refresh ? "?refresh=1" : ""));
+      var settled = await Promise.allSettled([
+        api.get("/api/appstore/packages" + (refresh ? "?refresh=1" : "")),
+        api.get("/api/sites")
+      ]);
+      if (settled[0].status !== "fulfilled") {
+        throw settled[0].reason || new Error("无法加载软件包列表");
+      }
+      var res = settled[0].value;
       packagesCache = res.packages || [];
+
+      if (settled[1].status === "fulfilled" && settled[1].value && settled[1].value.panel) {
+        panelMigrated443 = !!settled[1].value.panel.migrated_443;
+      }
+
       var metaEl = document.getElementById("store-snap-meta");
       if (metaEl) {
-        var syncTxt = res.snapshot_synced ? (" · 快照同步于 " + new Date(res.snapshot_synced).toLocaleString()) : " · 当前尚未同步仓库快照，安装将平滑回退上游";
+        var syncTxt = res.snapshot_synced
+          ? (" · 快照同步于 " + new Date(res.snapshot_synced).toLocaleString())
+          : " · 当前尚未同步仓库快照，安装将平滑回退上游";
         metaEl.textContent = "仓库快照 " + (res.snapshot_repo || "") + " (" + (res.snapshot_tag || "") + ")" + syncTxt;
       }
       renderGrid();
@@ -127,13 +169,111 @@
     }
   }
 
+  function hasCustomRegistry(slug) {
+    return slug === "teldrive" || slug === "rclone" || slug === "php83";
+  }
+
+  function buildCardActionsHTML(p) {
+    var installed = p.install_status === "installed";
+    var installing = p.install_status === "installing";
+    var isGuard443 = panelMigrated443 && (p.slug === "xray" || p.slug === "caddy");
+
+    if (!installed && !installing) {
+      var btns = ['<button type="button" class="btn btn-primary btn-sm" data-act="install" data-slug="' + api.esc(p.slug) + '">一键安装</button>'];
+      if (hasCustomRegistry(p.slug)) {
+        btns.push('<button type="button" class="btn btn-ghost btn-sm" data-act="registry" data-slug="' + api.esc(p.slug) + '">源设置</button>');
+      }
+      return btns.join("");
+    }
+
+    if (installing) {
+      return '<button type="button" class="btn btn-ghost btn-sm" data-act="open-task-log" data-slug="' + api.esc(p.slug) + '">安装进行中 · 查看实时日志</button>';
+    }
+
+    // 已安装：1 主按钮 + 1 次按钮 + 更多下拉菜单 (.action-menu)
+    var primaryBtn = "";
+    var primaryAct = "";
+    if (p.has_config) {
+      primaryAct = "config";
+      primaryBtn = '<button type="button" class="btn btn-primary btn-sm" data-act="config" data-slug="' + api.esc(p.slug) + '">配置向导</button>';
+    } else if (p.service_name) {
+      primaryAct = "restart";
+      primaryBtn = '<button type="button" class="btn btn-primary btn-sm" data-act="restart" data-slug="' + api.esc(p.slug) + '">重启</button>';
+    } else if (p.supports_upgrade) {
+      primaryAct = "upgrade";
+      primaryBtn = '<button type="button" class="btn btn-primary btn-sm" data-act="upgrade" data-slug="' + api.esc(p.slug) + '">升级最新版</button>';
+    }
+
+    var secondaryBtn = "";
+    var secondaryAct = "";
+    if (p.service_name) {
+      secondaryAct = "logs";
+      secondaryBtn = '<button type="button" class="btn btn-ghost btn-sm" data-act="logs" data-slug="' + api.esc(p.slug) + '">日志</button>';
+    } else if (hasCustomRegistry(p.slug)) {
+      secondaryAct = "registry";
+      secondaryBtn = '<button type="button" class="btn btn-ghost btn-sm" data-act="registry" data-slug="' + api.esc(p.slug) + '">源设置</button>';
+    }
+
+    var menuItems = [];
+    if (p.service_name && primaryAct !== "restart") {
+      menuItems.push('<button type="button" class="action-menu-item" data-act="restart" data-slug="' + api.esc(p.slug) + '">重启服务</button>');
+    }
+    if (p.service_name) {
+      if (isGuard443) {
+        menuItems.push(
+          '<button type="button" class="action-menu-item store-menu-disabled" disabled title="面板已迁移至 443，禁止停止防失联">' +
+          '<span>停止服务</span><span class="store-menu-note">面板已迁移至 443，禁止停止防失联</span>' +
+          '</button>'
+        );
+      } else {
+        menuItems.push('<button type="button" class="action-menu-item" data-act="stop" data-slug="' + api.esc(p.slug) + '">停止服务</button>');
+      }
+    }
+    if (p.supports_upgrade && primaryAct !== "upgrade") {
+      menuItems.push('<button type="button" class="action-menu-item" data-act="upgrade" data-slug="' + api.esc(p.slug) + '">升级官方最新版</button>');
+    }
+    if (p.can_rollback_snapshot) {
+      menuItems.push('<button type="button" class="action-menu-item" data-act="rollback" data-slug="' + api.esc(p.slug) + '">回退快照版</button>');
+    }
+    if (hasCustomRegistry(p.slug) && secondaryAct !== "registry") {
+      menuItems.push('<button type="button" class="action-menu-item" data-act="registry" data-slug="' + api.esc(p.slug) + '">源设置</button>');
+    }
+    if (!p.is_locked) {
+      if (menuItems.length > 0) {
+        menuItems.push('<div class="action-menu-divider"></div>');
+      }
+      menuItems.push('<button type="button" class="action-menu-item is-danger" data-act="uninstall" data-slug="' + api.esc(p.slug) + '">卸载</button>');
+    }
+
+    var moreMenuHTML = "";
+    if (menuItems.length > 0) {
+      moreMenuHTML =
+        '<div class="action-menu">' +
+        '  <button type="button" class="btn btn-ghost btn-sm action-menu-trigger" aria-haspopup="true" aria-expanded="false">更多 ▾</button>' +
+        '  <div class="action-menu-list" role="menu">' + menuItems.join("") + '</div>' +
+        '</div>';
+    }
+
+    return primaryBtn + secondaryBtn + moreMenuHTML;
+  }
+
   function renderGrid() {
     var grid = document.getElementById("store-grid");
     if (!grid) return;
 
     var list = packagesCache.filter(function (p) {
-      return currentCategory === "all" || p.category === currentCategory;
+      var catMatch = currentCategory === "all" || p.category === currentCategory;
+      if (!catMatch) return false;
+      if (!searchQuery) return true;
+      var hay = [p.display_name, p.slug, p.repo, p.description].join(" ").toLowerCase();
+      return hay.indexOf(searchQuery) !== -1;
     });
+
+    if (!list.length) {
+      grid.innerHTML = '<div class="card" style="grid-column:1 / -1;"><div class="card-body dash-empty">没有找到匹配的软件包，可尝试切换分类或清空搜索关键字。</div></div>';
+      updateBatchCount();
+      return;
+    }
 
     grid.innerHTML = list.map(function (p) {
       var installed = p.install_status === "installed";
@@ -170,51 +310,26 @@
       var updBadge = (upd && upd.has_update)
         ? '<span class="pill pill-blue">新版本可用: ' + api.esc(upd.upstream_version) + '</span>' : '';
 
-      var versionLine = '<div style="font-size:12px;color:#64748B;margin:8px 0 12px 0;">' +
-        '<span>当前版本: <strong class="mono" style="color:#0F172A;">' + api.esc(p.installed_version || "-") + '</strong></span>' +
+      var versionLine = '<div class="store-version-line">' +
+        '<span>当前版本: <strong class="mono store-version-val">' + api.esc(p.installed_version || "-") + '</strong></span>' +
         (p.snapshot_version ? ' · <span>仓库快照: <strong class="mono">' + api.esc(p.snapshot_version) + '</strong></span>' : '') +
         '</div>';
-
-      var actions = [];
-      if (!installed && !installing) {
-        actions.push('<button class="btn btn-primary btn-sm" data-act="install" data-slug="' + p.slug + '">安装</button>');
-      }
-      if (installed && p.supports_upgrade) {
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="upgrade" data-slug="' + p.slug + '">升级官方最新版</button>');
-      }
-      if (installed && p.can_rollback_snapshot) {
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="rollback" data-slug="' + p.slug + '">回退至快照版</button>');
-      }
-      if (installed && p.service_name) {
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="restart" data-slug="' + p.slug + '">重启</button>');
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="stop" data-slug="' + p.slug + '">停止</button>');
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="logs" data-slug="' + p.slug + '">日志</button>');
-      }
-      if (p.has_config) {
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="config" data-slug="' + p.slug + '">配置向导</button>');
-      }
-      if (p.slug === "teldrive" || p.slug === "rclone" || p.slug === "php83") {
-        actions.push('<button class="btn btn-ghost btn-sm" data-act="registry" data-slug="' + p.slug + '">源设置</button>');
-      }
-      if (installed && !p.is_locked) {
-        actions.push('<button class="btn btn-danger-outline btn-sm" data-act="uninstall" data-slug="' + p.slug + '">卸载</button>');
-      }
 
       var chkDisabled = installed || installing ? "disabled" : "";
       var chkChecked = selectedSlugs[p.slug] ? "checked" : "";
 
       return '<div class="card">' +
-        '  <div class="card-header">' +
-        '    <div style="display:flex;align-items:center;gap:8px;">' +
-        '      <input type="checkbox" class="pkg-chk" data-slug="' + p.slug + '" ' + chkDisabled + ' ' + chkChecked + '>' +
-        '      <div><h3 class="card-title">' + api.esc(p.display_name) + '</h3><div class="card-sub mono">' + api.esc(p.repo) + '</div></div>' +
+        '  <div class="card-header" style="flex-wrap:wrap;">' +
+        '    <div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
+        '      <input type="checkbox" class="pkg-chk" data-slug="' + api.esc(p.slug) + '" ' + chkDisabled + ' ' + chkChecked + '>' +
+        '      <div style="min-width:0;"><h3 class="card-title">' + api.esc(p.display_name) + '</h3><div class="card-sub mono">' + api.esc(p.repo) + '</div></div>' +
         '    </div>' +
         '    <div class="btn-row" style="gap:6px;flex-wrap:wrap;">' + statusBadge + lockBadge + svcBadge + updBadge + '</div>' +
         '  </div>' +
         '  <div class="card-body">' +
-        '    <div style="font-size:13px;color:#334155;">' + api.esc(p.description) + '</div>' +
+        '    <div class="store-pkg-desc">' + api.esc(p.description) + '</div>' +
         versionLine +
-        '    <div class="btn-row" style="flex-wrap:wrap;gap:6px;">' + actions.join("") + '</div>' +
+        '    <div class="btn-row store-card-actions">' + buildCardActionsHTML(p) + '</div>' +
         '  </div>' +
         '</div>';
     }).join("");
@@ -228,9 +343,22 @@
       });
     });
 
+    grid.querySelectorAll(".action-menu-trigger").forEach(function (trig) {
+      trig.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var menu = trig.closest(".action-menu");
+        if (!menu) return;
+        var willOpen = !menu.classList.contains("open");
+        closeAllActionMenus(menu);
+        menu.classList.toggle("open", willOpen);
+        trig.setAttribute("aria-expanded", willOpen ? "true" : "false");
+      });
+    });
+
     grid.querySelectorAll("[data-act]").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        handlePkgAction(btn.getAttribute("data-act"), btn.getAttribute("data-slug"));
+        closeAllActionMenus(null);
+        handlePkgAction(btn.getAttribute("data-act"), btn.getAttribute("data-slug"), btn);
       });
     });
     updateBatchCount();
@@ -241,11 +369,15 @@
     if (el) el.textContent = String(Object.keys(selectedSlugs).length);
   }
 
-  async function handlePkgAction(act, slug) {
+  async function handlePkgAction(act, slug, triggerBtn) {
+    if (act === "open-task-log") {
+      openGlobalLogs();
+      return;
+    }
     if (act === "install") {
-      await installWithPreflight(slug, "auto");
+      await installWithPreflight(slug, "auto", triggerBtn);
     } else if (act === "upgrade") {
-      var okUp = await api.confirm("升级至上游最新版", "确定直连上游 GitHub 拉取 " + slug + " 最新稳定版吗？升级后支持一键回退快照版。");
+      var okUp = await api.confirm("升级至上游最新版", "确定直连上游 GitHub 拉取 " + slug + " 最新稳定版吗？升级后支持一键回退快照版。", { okText: "确认升级", variant: "primary" });
       if (!okUp) return;
       await triggerInstall(slug, "upstream");
     } else if (act === "rollback") {
@@ -253,6 +385,12 @@
       if (!okRb) return;
       await triggerInstall(slug, "snapshot");
     } else if (act === "restart" || act === "stop" || act === "start") {
+      if (act === "stop" && panelMigrated443 && (slug === "xray" || slug === "caddy")) {
+        api.toast("面板已迁移至 443，禁止停止 " + slug + " 以防失联", "error");
+        return;
+      }
+      var isBtn = triggerBtn && triggerBtn.classList && triggerBtn.classList.contains("btn");
+      if (isBtn) ui.setButtonLoading(triggerBtn, true, "执行中...");
       try {
         await api.post("/api/appstore/packages/" + slug + "/service", { action: act });
         api.toast(slug + " 服务操作成功", "success");
@@ -260,6 +398,8 @@
         if (global.VpsApp && global.VpsApp.refreshOverview) global.VpsApp.refreshOverview();
       } catch (err) {
         api.toast(err.message, "error");
+      } finally {
+        if (isBtn && document.body.contains(triggerBtn)) ui.setButtonLoading(triggerBtn, false);
       }
     } else if (act === "logs") {
       openServiceLogsModal(slug);
@@ -268,6 +408,7 @@
       if (!okUn) return;
       try {
         await api.post("/api/appstore/packages/" + slug + "/uninstall", {});
+        openGlobalLogs(slug, "已执行卸载: " + slug);
         api.toast(slug + " 已卸载", "success");
         loadPackages(false);
         if (global.VpsApp && global.VpsApp.refreshOverview) global.VpsApp.refreshOverview();
@@ -283,7 +424,8 @@
     }
   }
 
-  async function installWithPreflight(slug, mode) {
+  async function installWithPreflight(slug, mode, triggerBtn) {
+    if (triggerBtn) ui.setButtonLoading(triggerBtn, true, "预检中...");
     try {
       var pre = await api.get("/api/appstore/packages/" + slug + "/preflight");
       if (!pre.ok) {
@@ -297,13 +439,15 @@
       await triggerInstall(slug, mode);
     } catch (err) {
       api.toast("预检失败: " + err.message, "error");
+    } finally {
+      if (triggerBtn && document.body.contains(triggerBtn)) ui.setButtonLoading(triggerBtn, false);
     }
   }
 
   async function triggerInstall(slug, mode) {
     try {
       await api.post("/api/appstore/packages/" + slug + "/install", { mode: mode });
-      appendLogLine(slug, "已提交安装任务 (mode=" + mode + ")...");
+      openGlobalLogs(slug, "已提交安装任务 (mode=" + mode + ")...");
       loadPackages(false);
     } catch (err) {
       api.toast(err.message, "error");
@@ -316,17 +460,23 @@
       api.toast("请先勾选要安装的软件包", "error");
       return;
     }
+    var btn = document.getElementById("btn-store-batch");
+    ui.setButtonLoading(btn, true, "提交中...");
     try {
       await api.post("/api/appstore/batch-install", { slugs: slugs, mode: "auto" });
       selectedSlugs = {};
-      appendLogLine("batch", "已提交批量安装队列: " + slugs.join(", "));
+      openGlobalLogs("batch", "已提交批量安装队列: " + slugs.join(", "));
       loadPackages(false);
     } catch (err) {
       api.toast(err.message, "error");
+    } finally {
+      ui.setButtonLoading(btn, false);
     }
   }
 
   async function checkUpdates() {
+    var btn = document.getElementById("btn-store-updates");
+    ui.setButtonLoading(btn, true, "检查中...");
     try {
       api.toast("正在查询上游最新版本...");
       var res = await api.post("/api/appstore/check-updates", {});
@@ -336,6 +486,8 @@
       api.toast("上游版本检查完成", "success");
     } catch (err) {
       api.toast(err.message, "error");
+    } finally {
+      ui.setButtonLoading(btn, false);
     }
   }
 
@@ -353,13 +505,12 @@
       '<p>网站保活引擎需运行宿主机 Chromium，建议确保 <strong>物理内存 + Swap ≥ 2048 MB</strong>。</p>' +
       '<p class="mono">当前物理内存: ' + pre.ram_mb + ' MB · 当前 Swap: ' + pre.swap_mb + ' MB</p>' +
       '<div class="btn-row" style="margin-top:16px;">' +
-      '  <button id="btn-mk-swap" class="btn btn-primary">一键创建 2 GB Swap 并继续安装</button>' +
+      '  <button id="btn-mk-swap" class="btn btn-primary" type="button">一键创建 2 GB Swap 并继续安装</button>' +
       '</div>';
     showCustomModal("内存门禁检测", body, "");
     document.getElementById("btn-mk-swap").addEventListener("click", async function () {
       var btn = document.getElementById("btn-mk-swap");
-      btn.disabled = true;
-      btn.textContent = "正在创建 2 GB Swap...";
+      ui.setButtonLoading(btn, true, "正在创建 2 GB Swap...");
       try {
         await api.post("/api/appstore/swap", {});
         api.toast("2 GB Swap 创建成功，继续安装 " + slug, "success");
@@ -368,8 +519,7 @@
         await triggerInstall(slug, "auto");
       } catch (err) {
         api.toast(err.message, "error");
-        btn.disabled = false;
-        btn.textContent = "一键创建 2 GB Swap 并继续安装";
+        ui.setButtonLoading(btn, false);
       }
     });
   }
@@ -391,8 +541,8 @@
       var st = await api.get("/api/appstore/teldrive");
       var body =
         '<div class="subtabs">' +
-        '  <button class="subtab-btn active" id="td-tab1">阶段 1: Teldrive 2.0 基础配置</button>' +
-        '  <button class="subtab-btn" id="td-tab2">阶段 2: API Token & Rclone WebDAV</button>' +
+        '  <button type="button" class="subtab-btn active" id="td-tab1">阶段 1: Teldrive 2.0 基础配置</button>' +
+        '  <button type="button" class="subtab-btn" id="td-tab2">阶段 2: API Token & Rclone WebDAV</button>' +
         '</div>' +
         '<div id="td-pane1">' +
         '  <div class="form-group">' +
@@ -446,6 +596,8 @@
       });
 
       document.getElementById("td-test-pg").addEventListener("click", async function () {
+        var btn = document.getElementById("td-test-pg");
+        ui.setButtonLoading(btn, true, "测试中...");
         try {
           var res = await api.post("/api/appstore/teldrive/test-pg", { dsn: document.getElementById("td-pg-dsn").value.trim() });
           detectedPGVer = res.pg_version || "";
@@ -455,10 +607,14 @@
           api.toast("PostgreSQL 连通成功 (版本 " + res.full_version + ")", "success");
         } catch (err) {
           api.toast(err.message, "error");
+        } finally {
+          ui.setButtonLoading(btn, false);
         }
       });
 
       document.getElementById("td-gen-keys").addEventListener("click", async function () {
+        var btn = document.getElementById("td-gen-keys");
+        ui.setButtonLoading(btn, true, "生成中...");
         try {
           var ks = await api.post("/api/appstore/teldrive/gen-keys", {});
           document.getElementById("td-sign-key").value = ks.signing_key;
@@ -467,15 +623,19 @@
           api.toast("已生成随机 256-bit 密钥组", "success");
         } catch (err) {
           api.toast(err.message, "error");
+        } finally {
+          ui.setButtonLoading(btn, false);
         }
       });
 
       document.getElementById("td-save-1").addEventListener("click", async function () {
+        var btn = document.getElementById("td-save-1");
         var encVer = document.getElementById("td-enc-ver").value.trim() || "v1";
         var encKey = document.getElementById("td-enc-key").value.trim();
         var encMap = {};
         if (encKey) encMap[encVer] = encKey;
         var users = document.getElementById("td-allowed").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        ui.setButtonLoading(btn, true, "保存启动中...");
         try {
           await api.post("/api/appstore/teldrive/stage1", {
             pg_dsn: document.getElementById("td-pg-dsn").value.trim(),
@@ -495,10 +655,14 @@
           loadPackages(false);
         } catch (err) {
           api.toast(err.message, "error");
+        } finally {
+          ui.setButtonLoading(btn, false);
         }
       });
 
       document.getElementById("td-save-2").addEventListener("click", async function () {
+        var btn = document.getElementById("td-save-2");
+        ui.setButtonLoading(btn, true, "启动中...");
         try {
           var res = await api.post("/api/appstore/teldrive/stage2", {
             api_token: document.getElementById("td-api-token").value.trim(),
@@ -509,6 +673,7 @@
           loadPackages(false);
         } catch (err) {
           api.toast(err.message, "error");
+          ui.setButtonLoading(btn, false);
         }
       });
     } catch (err) {
@@ -527,6 +692,8 @@
         '<button id="ar-save" class="btn btn-primary" type="button">保存并重启 Aria2</button>';
       showCustomModal("Aria2 下载配置 (127.0.0.1:6800)", body, "");
       document.getElementById("ar-save").addEventListener("click", async function () {
+        var btn = document.getElementById("ar-save");
+        ui.setButtonLoading(btn, true, "保存中...");
         try {
           await api.put("/api/appstore/aria2", {
             rpc_secret: document.getElementById("ar-secret").value,
@@ -536,6 +703,7 @@
           closeCustomModal();
         } catch (err) {
           api.toast(err.message, "error");
+          ui.setButtonLoading(btn, false);
         }
       });
     } catch (err) {
@@ -556,6 +724,8 @@
         '<pre id="ol-out" class="terminal-box hidden" style="margin-top:12px;"></pre>';
       showCustomModal("OpenList 配置", body, "");
       document.getElementById("ol-save").addEventListener("click", async function () {
+        var btn = document.getElementById("ol-save");
+        ui.setButtonLoading(btn, true, "应用中...");
         try {
           var res = await api.put("/api/appstore/openlist", {
             port: parseInt(document.getElementById("ol-port").value, 10) || 5244,
@@ -567,11 +737,13 @@
             var out = document.getElementById("ol-out");
             out.textContent = res.admin_output;
             out.classList.remove("hidden");
+            ui.setButtonLoading(btn, false);
           } else {
             closeCustomModal();
           }
         } catch (err) {
           api.toast(err.message, "error");
+          ui.setButtonLoading(btn, false);
         }
       });
     } catch (err) {
@@ -591,9 +763,11 @@
 
     showCustomModal("Release Registry 源覆盖 · " + slug, body, "");
     document.getElementById("reg-save").addEventListener("click", async function () {
+      var btn = document.getElementById("reg-save");
       var payload = (slug === "php83")
         ? { static_tar_url: document.getElementById("reg-tar").value.trim(), static_sha256: document.getElementById("reg-sha").value.trim() }
         : { custom_repo: document.getElementById("reg-repo").value.trim(), custom_tag: document.getElementById("reg-tag").value.trim() };
+      ui.setButtonLoading(btn, true, "保存中...");
       try {
         await api.put("/api/appstore/packages/" + slug + "/registry", payload);
         api.toast("源配置已保存", "success");
@@ -601,6 +775,7 @@
         loadPackages(false);
       } catch (err) {
         api.toast(err.message, "error");
+        ui.setButtonLoading(btn, false);
       }
     });
   }

@@ -53,36 +53,35 @@
   }
 
   function copyText(text, okMsg) {
-    var val = String(text == null ? "" : text);
-    if (!val) {
-      api.toast("内容为空，无需复制", "error");
-      return;
-    }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(val).then(function () {
-        api.toast(okMsg || "已复制到剪贴板", "success");
-      }).catch(function () {
-        fallbackCopy(val, okMsg);
-      });
-      return;
-    }
-    fallbackCopy(val, okMsg);
+    return api.copyText(text, okMsg);
   }
 
-  function fallbackCopy(val, okMsg) {
-    var ta = document.createElement("textarea");
-    ta.value = val;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      document.execCommand("copy");
-      api.toast(okMsg || "已复制到剪贴板", "success");
-    } catch (_) {
-      api.toast("复制失败，请手动复制", "error");
+  function setButtonLoading(btn, loading, text) {
+    if (typeof btn === "string") {
+      btn = document.querySelector(btn);
     }
-    document.body.removeChild(ta);
+    if (!btn) return;
+
+    if (loading) {
+      if (btn.__vpsOrigHtml === undefined) {
+        btn.__vpsOrigHtml = btn.innerHTML;
+      }
+      var label = text !== undefined ? text : (btn.textContent || "处理中...");
+      btn.disabled = true;
+      btn.classList.add("is-loading");
+      btn.setAttribute("aria-busy", "true");
+      btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>' + api.esc(label) + '</span>';
+    } else {
+      btn.disabled = false;
+      btn.classList.remove("is-loading");
+      btn.removeAttribute("aria-busy");
+      if (text !== undefined) {
+        btn.textContent = text;
+      } else if (btn.__vpsOrigHtml !== undefined) {
+        btn.innerHTML = btn.__vpsOrigHtml;
+      }
+      delete btn.__vpsOrigHtml;
+    }
   }
 
   function tip(title, body) {
@@ -300,6 +299,7 @@
     genSecret: genSecret,
     copyText: copyText,
     openModal: openModal,
-    closeModal: closeModal
+    closeModal: closeModal,
+    setButtonLoading: setButtonLoading
   };
 })(window);

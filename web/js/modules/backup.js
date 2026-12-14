@@ -4,26 +4,61 @@
   var api = global.VpsApi;
   var ui = global.VpsUI;
   var activeSubtab = "strategy";
-  var bkLogs = [];
   var statusCache = null;
   var githubReleasesCache = [];
   var pendingUploadFile = null;
+  var restartTimer = null;
 
-  function appendBkLog(topic, msg) {
-    var ts = new Date().toLocaleTimeString();
-    bkLogs.push("[" + ts + "] [" + topic + "] " + msg);
-    if (bkLogs.length > 250) bkLogs = bkLogs.slice(bkLogs.length - 250);
-    var box = document.getElementById("bk-sse-console");
-    if (box) {
-      box.textContent = bkLogs.join("\n");
-      box.scrollTop = box.scrollHeight;
+  function openGlobalBkLogs(topic, msg) {
+    if (global.VpsApp && global.VpsApp.logDrawer) {
+      if (msg) {
+        global.VpsApp.logDrawer.setRunning(true, "备份任务执行中");
+        global.VpsApp.logDrawer.append(topic || "backup", msg);
+      }
+      global.VpsApp.logDrawer.open();
     }
   }
 
-  window.addEventListener("vpshub:backup_log", function (e) {
-    var d = e.detail || {};
-    appendBkLog(d.topic || "backup", d.message || "");
-  });
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function formatCronLocalHint(expr) {
+    var parts = String(expr || "").trim().split(/\s+/);
+    if (parts.length !== 5) {
+      return "请输入标准 5 段 Cron 表达式（分 时 日 月 周），例如 0 3 * * *";
+    }
+    var minPart = parts[0];
+    var hourPart = parts[1];
+    var domPart = parts[2];
+    var dowPart = parts[4];
+
+    if (!/^\d+$/.test(minPart) || !/^\d+$/.test(hourPart)) {
+      return "基于服务器 UTC 时区调度；当前表达式含通配或步长，将按 UTC 匹配触发。";
+    }
+    var m = parseInt(minPart, 10);
+    var h = parseInt(hourPart, 10);
+    if (m < 0 || m > 59 || h < 0 || h > 23) {
+      return "分钟需在 0-59、小时需在 0-23 之间。";
+    }
+
+    var utcRef = new Date(Date.UTC(2026, 0, 15, h, m, 0));
+    var localH = pad2(utcRef.getHours());
+    var localM = pad2(utcRef.getMinutes());
+    var dayDiff = utcRef.getDate() - 15;
+    var dayShift = dayDiff > 0 ? "（次日）" : (dayDiff < 0 ? "（前一日）" : "");
+    var offsetMin = -utcRef.getTimezoneOffset();
+    var offsetSign = offsetMin >= 0 ? "+" : "-";
+    var absMin = Math.abs(offsetMin);
+    var tzLabel = "UTC" + offsetSign + (absMin % 60 === 0 ? String(absMin / 60) : (Math.floor(absMin / 60) + ":" + pad2(absMin % 60)));
+
+    var freq = "按指定日期";
+    if (domPart === "*" && dowPart === "*") freq = "每天";
+    else if (domPart.indexOf("*/") === 0 && dowPart === "*") freq = "每 " + domPart.slice(2) + " 天";
+    else if (domPart === "*" && dowPart !== "*") freq = "每周（周 " + dowPart + "）";
+
+    return "对应浏览器本地时间（" + tzLabel + "）：" + freq + " " + localH + ":" + localM + dayShift + "（UTC 原值 " + pad2(h) + ":" + pad2(m) + "）";
+  }
 
   window.addEventListener("vpshub:backup_done", function (e) {
     var d = e.detail || {};
@@ -57,14 +92,15 @@
       '      <div class="card-sub">SQLite VACUUM INTO 一致性快照 · 私有 GitHub Release 托管 · 脱敏 BACKUPS.md 台账与 SMTP 邮件报告</div>' +
       '    </div>' +
       '    <div class="btn-row">' +
+      '      <button id="bk-btn-logs" class="btn btn-ghost btn-sm" type="button">查看实时日志</button>' +
       '      <button id="bk-btn-smtp" class="btn btn-ghost btn-sm" type="button">SMTP 邮件通知设置</button>' +
       '      <button id="bk-btn-run" class="btn btn-primary btn-sm" type="button">立即执行加密备份</button>' +
       '    </div>' +
       '  </div>' +
       '  <div class="card-body">' +
       '    <div class="subtabs">' +
-      '      <button class="subtab-btn ' + (activeSubtab === "strategy" ? "active" : "") + '" data-bk-tab="strategy">备份策略与台账</button>' +
-      '      <button class="subtab-btn ' + (activeSubtab === "restore" ? "active" : "") + '" data-bk-tab="restore">还原中心 (GitHub / 本地 .enc)</button>' +
+      '      <button type="button" class="subtab-btn ' + (activeSubtab === "strategy" ? "active" : "") + '" data-bk-tab="strategy">备份策略与台账</button>' +
+      '      <button type="button" class="subtab-btn ' + (activeSubtab === "restore" ? "active" : "") + '" data-bk-tab="restore">还原中心 (GitHub / 本地 .enc)</button>' +
       '    </div>' +
       '    <div id="bk-tab-body"></div>' +
       '  </div>' +
@@ -81,20 +117,31 @@
       });
     });
 
+    document.getElementById("bk-btn-logs").addEventListener("click", function () {
+      if (global.VpsApp && global.VpsApp.logDrawer) {
+        global.VpsApp.logDrawer.toggle();
+      }
+    });
+
     document.getElementById("bk-btn-smtp").addEventListener("click", function () {
-      var settingsBtn = document.getElementById("btn-open-settings");
-      if (settingsBtn) settingsBtn.click();
+      if (global.VpsApp && typeof global.VpsApp.navigate === "function") {
+        global.VpsApp.navigate("settings", "notify");
+      }
     });
 
     document.getElementById("bk-btn-run").addEventListener("click", async function () {
+      var btn = document.getElementById("bk-btn-run");
       var ok = await api.confirm("立即执行备份", "将打包数据库快照、配置、证书与动态感知组件并加密上传至私有 GitHub 仓库，确认立即开始？");
       if (!ok) return;
+      ui.setButtonLoading(btn, true, "提交中...");
       try {
         await api.post("/api/backup/run", {});
-        appendBkLog("manual", "已提交后台备份任务，等待执行日志...");
+        openGlobalBkLogs("manual", "已提交后台备份任务，等待执行日志...");
         api.toast("加密备份任务已启动");
       } catch (err) {
         api.toast(err.message, "error");
+      } finally {
+        if (document.body.contains(btn)) ui.setButtonLoading(btn, false);
       }
     });
 
@@ -131,8 +178,8 @@
       '    <div class="card-body">' +
       '      <form id="bk-config-form">' +
       '        <div class="form-group">' +
-      '          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">' +
-      '            <input id="bk-enabled" type="checkbox" style="width:auto;" />' +
+      '          <label class="checkbox-row">' +
+      '            <input id="bk-enabled" type="checkbox" />' +
       '            <span>启用定时自动加密备份</span>' +
       '          </label>' +
       '        </div>' +
@@ -144,6 +191,7 @@
       '          <label>Fine-grained PAT <span id="bk-pat-badge" class="pill pill-gray">未设置</span></label>' +
       ui.secretField({ id: "bk-pat", copyable: true, placeholder: "留空表示保持当前加密存储的 PAT", hint: "需开启目标仓库 Contents: Read and write 权限" }) +
       '        </div>' +
+      '        <div id="bk-gh-test-result" class="hidden" style="margin-bottom:12px;"></div>' +
       '        <div class="form-group">' +
       '          <label>独立备份加密口令 <span id="bk-pass-badge" class="pill pill-gray">未设置</span></label>' +
       ui.secretField({ id: "bk-pass", genProfile: "passphrase", genLabel: "生成高强度口令", copyable: true, placeholder: "用于 Argon2id 派生 AES-256-GCM 密钥，留空不变", hint: "请务必复制并离线妥善保存该口令！丢失口令将无法解密任何 .enc 备份归档。" }) +
@@ -158,22 +206,24 @@
       '              <button type="button" class="btn btn-ghost btn-xs bk-cpreset" data-cron="0 3 * * 0">每周日</button>' +
       '              <button type="button" class="btn btn-ghost btn-xs" id="bk-cron-off">关闭自动备份</button>' +
       '            </div>' +
-      '            <div class="form-hint">基于服务器 UTC 时区执行（北京时间 = UTC + 8 小时）</div>' +
+      '            <div id="bk-cron-local-hint" class="form-hint" style="color:var(--accent);font-weight:500;"></div>' +
       '          </div>' +
       '          <div class="form-group">' +
       '            <label>GitHub Release 保留份数</label>' +
       '            <input id="bk-keep" type="number" min="1" max="100" value="7" />' +
       '          </div>' +
       '        </div>' +
-      '        <button class="btn btn-primary" type="submit">保存备份策略</button>' +
+      '        <div class="btn-row">' +
+      '          <button id="bk-test-gh" class="btn btn-ghost btn-sm" type="button">测试 GitHub 连接</button>' +
+      '          <button id="bk-save-btn" class="btn btn-primary btn-sm" type="submit">保存备份策略</button>' +
+      '        </div>' +
       '      </form>' +
       '    </div>' +
       '  </div>' +
       '  <div class="card">' +
-      '    <div class="card-header"><h3 class="card-title">动态范围感知 & 实时日志 (SSE)</h3></div>' +
+      '    <div class="card-header"><h3 class="card-title">动态备份范围清单</h3></div>' +
       '    <div class="card-body">' +
-      '      <div id="bk-scope-box" style="margin-bottom:12px;font-size:13px;color:#334155;">加载中...</div>' +
-      '      <pre id="bk-sse-console" class="terminal-box" style="max-height:220px;"></pre>' +
+      '      <div id="bk-scope-box" style="font-size:13px;color:var(--text-secondary);">加载中...</div>' +
       '    </div>' +
       '  </div>' +
       '</div>' +
@@ -187,12 +237,21 @@
       '  </div>' +
       '</div>';
 
-    document.getElementById("bk-sse-console").textContent = bkLogs.length ? bkLogs.join("\n") : "等待备份或还原执行日志...";
+    var cronEl = document.getElementById("bk-cron");
+    var cronHintEl = document.getElementById("bk-cron-local-hint");
+    function updateBkCronHint() {
+      if (cronHintEl && cronEl) {
+        cronHintEl.textContent = formatCronLocalHint(cronEl.value);
+      }
+    }
+
+    cronEl.addEventListener("input", updateBkCronHint);
 
     body.querySelectorAll(".bk-cpreset").forEach(function (b) {
       b.addEventListener("click", function () {
-        document.getElementById("bk-cron").value = b.getAttribute("data-cron");
+        cronEl.value = b.getAttribute("data-cron");
         document.getElementById("bk-enabled").checked = true;
+        updateBkCronHint();
       });
     });
     var offBtn = document.getElementById("bk-cron-off");
@@ -203,28 +262,73 @@
       });
     }
 
+    document.getElementById("bk-test-gh").addEventListener("click", async function () {
+      var btn = document.getElementById("bk-test-gh");
+      var resultEl = document.getElementById("bk-gh-test-result");
+      var repoVal = document.getElementById("bk-repo").value.trim();
+      var patVal = document.getElementById("bk-pat").value.trim();
+      if (!repoVal) {
+        api.toast("请先填写 GitHub 仓库 (owner/repo)", "error");
+        return;
+      }
+      ui.setButtonLoading(btn, true, "测试连接中...");
+      try {
+        var resp = await api.post("/api/backup/test-github", { repo: repoVal, pat: patVal });
+        var info = (resp && resp.result) ? resp.result : (resp || {});
+        var privBadge = info.private
+          ? '<span class="pill pill-green">私有仓库</span>'
+          : '<span class="pill pill-amber">公开仓库（建议设为私有）</span>';
+        var pushBadge = info.can_push
+          ? '<span class="pill pill-green">可推送 (can_push)</span>'
+          : '<span class="pill pill-red">无推送权限</span>';
+        resultEl.className = "secret-box";
+        resultEl.style.margin = "0 0 12px 0";
+        resultEl.innerHTML =
+          '<div style="font-weight:600;margin-bottom:6px;">GitHub 仓库连通测试结果</div>' +
+          '<div class="btn-row" style="gap:8px;flex-wrap:wrap;">' +
+          '  <span>仓库：<code class="mono">' + api.esc(info.full_name || repoVal) + '</code></span>' +
+          privBadge +
+          pushBadge +
+          '  <span class="pill pill-blue">默认分支: ' + api.esc(info.default_branch || "-") + '</span>' +
+          '</div>';
+        api.toast("GitHub 仓库连接测试成功", "success");
+      } catch (err) {
+        resultEl.className = "alert alert-danger";
+        resultEl.style.margin = "0 0 12px 0";
+        resultEl.textContent = "GitHub 连接测试失败：" + err.message;
+        api.toast(err.message, "error");
+      } finally {
+        if (document.body.contains(btn)) ui.setButtonLoading(btn, false);
+      }
+    });
+
     document.getElementById("bk-config-form").addEventListener("submit", async function (e) {
       e.preventDefault();
+      var saveBtn = document.getElementById("bk-save-btn");
       var payload = {
         enabled: document.getElementById("bk-enabled").checked,
         repo: document.getElementById("bk-repo").value.trim(),
         pat: document.getElementById("bk-pat").value.trim(),
         passphrase: document.getElementById("bk-pass").value,
-        cron_expr: document.getElementById("bk-cron").value.trim() || "0 3 * * *",
+        cron_expr: cronEl.value.trim() || "0 3 * * *",
         keep_count: parseInt(document.getElementById("bk-keep").value, 10) || 7
       };
+      ui.setButtonLoading(saveBtn, true, "保存中...");
       try {
         await api.put("/api/backup/config", payload);
         document.getElementById("bk-pat").value = "";
         document.getElementById("bk-pass").value = "";
-        api.toast("备份策略已加密保存");
+        api.toast("备份策略已加密保存", "success");
         await loadBackupStatus();
       } catch (err) {
         api.toast("保存失败: " + err.message, "error");
+      } finally {
+        if (document.body.contains(saveBtn)) ui.setButtonLoading(saveBtn, false);
       }
     });
 
     populateStrategyData();
+    updateBkCronHint();
   }
 
   function populateStrategyData() {
@@ -238,7 +342,11 @@
     var repoEl = document.getElementById("bk-repo");
     if (repoEl) repoEl.value = cfg.repo || "";
     var cronEl = document.getElementById("bk-cron");
-    if (cronEl) cronEl.value = cfg.cron_expr || "0 3 * * *";
+    if (cronEl) {
+      cronEl.value = cfg.cron_expr || "0 3 * * *";
+      var cronHintEl = document.getElementById("bk-cron-local-hint");
+      if (cronHintEl) cronHintEl.textContent = formatCronLocalHint(cronEl.value);
+    }
     var keepEl = document.getElementById("bk-keep");
     if (keepEl) keepEl.value = cfg.keep_count || 7;
 
@@ -262,16 +370,19 @@
         ? '<span class="pill pill-green">外部 PostgreSQL 已配置 (版本 ' + api.esc(scope.pg_version || "自动探测") + ' · ' + api.esc(scope.pg_dump_binary || "pg_dump") + ')</span>'
         : '<span class="pill pill-gray">未安装 Teldrive / 外部 PG（备份时自动跳过）</span>';
       scopeBox.innerHTML =
-        '<div style="margin-bottom:6px;"><strong>必选核心归档：</strong><br/>' + coreTags + '</div>' +
-        '<div style="margin-bottom:6px;"><strong>证书与保活截图：</strong>' +
-        '已签域名目录 ' + (scope.cert_domains || 0) + ' 个 · 保活故障截图 ' + (scope.keepalive_shots || 0) + ' 张</div>' +
-        '<div><strong>Teldrive 2.0 + Rclone + PG：</strong>' + pgHtml + '</div>';
+        '<div class="secret-box" style="margin-top:0;">' +
+        '  <div style="margin-bottom:8px;"><strong>必选核心归档：</strong><div style="margin-top:6px;">' + (coreTags || '<span style="color:var(--muted);">默认全量配置与数据库</span>') + '</div></div>' +
+        '  <div style="margin-bottom:8px;"><strong>证书与保活截图：</strong>' +
+        '    已签域名目录 <strong class="mono">' + (scope.cert_domains || 0) + '</strong> 个 · 保活故障截图 <strong class="mono">' + (scope.keepalive_shots || 0) + '</strong> 张</div>' +
+        '  <div><strong>Teldrive 2.0 + Rclone + PG：</strong>' + pgHtml + '</div>' +
+        '</div>' +
+        '<div class="gh-notice" style="margin-bottom:0;">每次执行加密备份或安全还原时，实时进度与终端日志会自动同步到右下角「任务日志」抽屉。</div>';
     }
 
     var tb = document.getElementById("bk-records-tbody");
     if (tb) {
       if (!records.length) {
-        tb.innerHTML = '<tr><td colspan="8" style="color:#64748B;">暂无备份记录</td></tr>';
+        tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted);">暂无备份记录</td></tr>';
       } else {
         tb.innerHTML = records.map(function (r) {
           var stCls = r.status === "success" ? "pill-green" : (r.status === "running" ? "pill-blue" : "pill-red");
@@ -304,7 +415,7 @@
       '    <div class="card-body table-wrap">' +
       '      <table>' +
       '        <thead><tr><th>Tag / 归档</th><th>大小</th><th>发布时间</th><th>操作</th></tr></thead>' +
-      '        <tbody id="bk-gh-tbody"><tr><td colspan="4" style="color:#64748B;">点击右上角「拉取 Releases 列表」获取可用加密备份</td></tr></tbody>' +
+      '        <tbody id="bk-gh-tbody"><tr><td colspan="4" style="color:var(--muted);">点击右上角「拉取 Releases 列表」获取可用加密备份</td></tr></tbody>' +
       '      </table>' +
       '    </div>' +
       '  </div>' +
@@ -320,9 +431,9 @@
       '          <label>备份加密口令</label>' +
       ui.secretField({ id: "bk-upload-pass", copyable: false, placeholder: "输入打包时设置的独立加密口令" }) +
       '        </div>' +
-      '        <button class="btn btn-primary" type="submit">第一步：解密预检 Manifest</button>' +
+      '        <button id="bk-upload-submit" class="btn btn-primary" type="submit">第一步：解密预检 Manifest</button>' +
       '      </form>' +
-      '      <div style="margin-top:16px;padding:10px 12px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;color:#475569;">' +
+      '      <div class="secret-box" style="margin-top:16px;margin-bottom:0;font-size:12px;color:var(--text-secondary);">' +
       '        <strong>裸机离线还原 CLI：</strong>如系统已重装或仅安装二进制，可直接运行<br/>' +
       '        <code>vps-hub restore --file /path/to/backup-xxx.enc</code>' +
       '      </div>' +
@@ -334,8 +445,7 @@
 
     document.getElementById("bk-btn-fetch-gh").addEventListener("click", async function () {
       var btn = this;
-      btn.disabled = true;
-      btn.textContent = "拉取中...";
+      ui.setButtonLoading(btn, true, "拉取中...");
       try {
         var res = await api.get("/api/backup/github-releases");
         githubReleasesCache = res.releases || [];
@@ -344,13 +454,13 @@
       } catch (err) {
         api.toast("拉取失败: " + err.message, "error");
       } finally {
-        btn.disabled = false;
-        btn.textContent = "拉取 Releases 列表";
+        if (document.body.contains(btn)) ui.setButtonLoading(btn, false);
       }
     });
 
     document.getElementById("bk-upload-form").addEventListener("submit", async function (e) {
       e.preventDefault();
+      var btn = document.getElementById("bk-upload-submit");
       var fileInput = document.getElementById("bk-upload-file");
       var pass = document.getElementById("bk-upload-pass").value;
       if (!fileInput.files || !fileInput.files.length) {
@@ -361,6 +471,7 @@
       var fd = new FormData();
       fd.append("file", pendingUploadFile);
       fd.append("passphrase", pass);
+      ui.setButtonLoading(btn, true, "解密预检中...");
       try {
         var data = await postMultipart("/api/backup/inspect-upload", fd);
         openRestoreConfirmModal({
@@ -370,6 +481,8 @@
         });
       } catch (err) {
         api.toast("解密预检失败: " + err.message, "error");
+      } finally {
+        if (document.body.contains(btn)) ui.setButtonLoading(btn, false);
       }
     });
   }
@@ -400,15 +513,15 @@
     var tb = document.getElementById("bk-gh-tbody");
     if (!tb) return;
     if (!githubReleasesCache.length) {
-      tb.innerHTML = '<tr><td colspan="4" style="color:#64748B;">暂无已加载的 Release，请点击「拉取 Releases 列表」。</td></tr>';
+      tb.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">暂无已加载的 Release，请点击「拉取 Releases 列表」。</td></tr>';
       return;
     }
     tb.innerHTML = githubReleasesCache.map(function (rel) {
       return '<tr>' +
-        '<td><code>' + api.esc(rel.tag_name) + '</code><div style="font-size:11px;color:#64748B;">' + api.esc(rel.asset_name) + '</div></td>' +
+        '<td><code>' + api.esc(rel.tag_name) + '</code><div style="font-size:11px;color:var(--muted);">' + api.esc(rel.asset_name) + '</div></td>' +
         '<td>' + formatBytes(rel.size_bytes) + '</td>' +
         '<td style="font-size:12px;">' + api.esc(new Date(rel.published_at).toLocaleString()) + '</td>' +
-        '<td><button class="btn btn-primary btn-sm bk-gh-restore" data-asset="' + rel.asset_id + '" data-tag="' + api.esc(rel.tag_name) + '">解密预检</button></td>' +
+        '<td><button type="button" class="btn btn-primary btn-sm bk-gh-restore" data-asset="' + rel.asset_id + '" data-tag="' + api.esc(rel.tag_name) + '">解密预检</button></td>' +
         '</tr>';
     }).join("");
 
@@ -443,8 +556,7 @@
         errEl.classList.remove("hidden");
         return;
       }
-      btn.disabled = true;
-      btn.textContent = "下载解密中...";
+      ui.setButtonLoading(btn, true, "下载解密中...");
       errEl.classList.add("hidden");
       try {
         var res = await api.post("/api/backup/inspect-github", { asset_id: assetId, passphrase: pass });
@@ -457,30 +569,98 @@
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove("hidden");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "下载并预检";
+        ui.setButtonLoading(btn, false);
       }
     });
   }
 
+  function openRestartGuideModal(newEntryUrl) {
+    if (restartTimer) {
+      clearInterval(restartTimer);
+      restartTimer = null;
+    }
+    var targetUrl = String(newEntryUrl || "").trim();
+    var sec = 5;
+
+    var urlBox = targetUrl
+      ? '<div class="preset-banner" style="margin-bottom:0;">' +
+        '  <div>' +
+        '    <div class="preset-banner-title">新面板入口地址</div>' +
+        '    <div class="preset-banner-desc"><a id="bk-new-url-link" class="mono" href="' + api.esc(targetUrl) + '">' + api.esc(targetUrl) + '</a></div>' +
+        '  </div>' +
+        '  <div class="btn-row">' +
+        '    <button type="button" id="bk-copy-new-url" class="btn btn-ghost btn-sm">复制地址</button>' +
+        '    <a class="btn btn-primary btn-sm" href="' + api.esc(targetUrl) + '">立即前往</a>' +
+        '  </div>' +
+        '</div>'
+      : '<div class="gh-notice" style="margin-bottom:0;">入口地址未变更，倒计时结束后请点击「刷新当前页面」重新连接控制台。</div>';
+
+    var body =
+      '<div class="alert alert-success">' +
+      '  <strong>还原成功！面板正在安全重启：</strong>预计 <strong id="bk-restart-sec">' + sec + '</strong> 秒后恢复服务。' +
+      '</div>' +
+      urlBox;
+
+    var footer = targetUrl
+      ? '<button id="bk-restart-stay" type="button" class="btn btn-ghost">留在当前页</button>' +
+        '<a href="' + api.esc(targetUrl) + '" class="btn btn-primary">立即前往新入口</a>'
+      : '<button id="bk-restart-reload" type="button" class="btn btn-primary">立即刷新当前页</button>';
+
+    ui.openModal("bk-modal-host", "面板正在安全重启", body, footer, 560);
+
+    var copyBtn = document.getElementById("bk-copy-new-url");
+    if (copyBtn && targetUrl) {
+      copyBtn.addEventListener("click", function () {
+        api.copyText(targetUrl, "已复制新面板入口地址");
+      });
+    }
+    var reloadBtn = document.getElementById("bk-restart-reload");
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", function () {
+        global.location.reload();
+      });
+    }
+    var stayBtn = document.getElementById("bk-restart-stay");
+    if (stayBtn) {
+      stayBtn.addEventListener("click", function () {
+        if (restartTimer) {
+          clearInterval(restartTimer);
+          restartTimer = null;
+        }
+        ui.closeModal("bk-modal-host");
+      });
+    }
+
+    restartTimer = setInterval(function () {
+      sec--;
+      var secEl = document.getElementById("bk-restart-sec");
+      if (secEl) secEl.textContent = String(Math.max(0, sec));
+      if (sec <= 0) {
+        clearInterval(restartTimer);
+        restartTimer = null;
+        if (targetUrl) {
+          global.location.href = targetUrl;
+        }
+      }
+    }, 1000);
+  }
+
   function openRestoreConfirmModal(ctx) {
-    var host = document.getElementById("bk-modal-host");
     var ins = ctx.inspect || {};
     var m = ins.manifest || {};
     var items = m.items || [];
 
     var crossBanner = ins.cross_arch
-      ? '<div class="alert alert-warning" style="background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;padding:10px 12px;border-radius:8px;margin-bottom:12px;">' +
+      ? '<div class="alert alert-warning" style="margin-bottom:12px;">' +
         '<strong>跨架构迁移提示：</strong>' + api.esc(ins.cross_arch_warning) + '</div>'
       : "";
 
     var pgConfirmBox = ins.has_pg_dump
-      ? '<div style="padding:10px 12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:8px;margin-top:12px;">' +
-        '  <div style="font-weight:600;color:#991B1B;margin-bottom:6px;">外部 PostgreSQL 快照选项 (' + api.esc(ins.pg_version || "custom dump") + ')</div>' +
-        '  <div style="font-size:12px;color:#7F1D1D;margin-bottom:8px;">默认仅恢复 Teldrive 2.0 连接配置而不改动远程数据库。</div>' +
-        '  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:#991B1B;font-size:13px;">' +
-        '    <input id="bk-restore-pg-chk" type="checkbox" style="width:auto;" />' +
+      ? '<div class="alert alert-danger" style="margin-top:12px;margin-bottom:0;">' +
+        '  <div style="font-weight:600;margin-bottom:6px;">外部 PostgreSQL 快照选项 (' + api.esc(ins.pg_version || "custom dump") + ')</div>' +
+        '  <div style="font-size:12px;margin-bottom:8px;">默认仅恢复 Teldrive 2.0 连接配置而不改动远程数据库。</div>' +
+        '  <label class="checkbox-row">' +
+        '    <input id="bk-restore-pg-chk" type="checkbox" />' +
         '    <span>【高危确认】同步执行 pg_restore --clean --if-exists 覆写远程数据库</span>' +
         '  </label>' +
         '</div>'
@@ -492,7 +672,7 @@
 
     var body =
       crossBanner +
-      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px;margin-bottom:12px;background:var(--bg-subtle);border:1px solid var(--border);padding:10px;border-radius:var(--radius);">' +
+      '<div class="form-grid" style="font-size:13px;margin-bottom:12px;background:var(--bg-subtle);border:1px solid var(--border);padding:10px;border-radius:var(--radius);">' +
       '  <div><strong>Tag：</strong><code>' + api.esc(m.tag) + '</code></div>' +
       '  <div><strong>源主机：</strong>' + api.esc(m.hostname) + ' (' + api.esc(m.arch) + ')</div>' +
       '  <div><strong>本机架构：</strong>' + api.esc(ins.host_arch) + '</div>' +
@@ -507,16 +687,14 @@
       '<button id="bk-exec-cancel" class="btn btn-ghost" type="button">取消</button>' +
       '<button id="bk-exec-ok" class="btn btn-danger" type="button">先本地应急备份并执行还原</button>';
     ui.openModal("bk-modal-host", "第二步：确认 Manifest 并执行安全还原", body, footer, 700);
-    var host = document.getElementById("bk-modal-host");
 
-    document.getElementById("bk-exec-cancel").addEventListener("click", function () { host.innerHTML = ""; });
+    document.getElementById("bk-exec-cancel").addEventListener("click", function () { ui.closeModal("bk-modal-host"); });
     document.getElementById("bk-exec-ok").addEventListener("click", async function () {
       var btn = this;
       var errEl = document.getElementById("bk-restore-err");
       var pgChk = document.getElementById("bk-restore-pg-chk");
       var restorePG = !!(pgChk && pgChk.checked);
-      btn.disabled = true;
-      btn.textContent = "还原执行中...";
+      ui.setButtonLoading(btn, true, "还原执行中...");
       errEl.classList.add("hidden");
       try {
         var res;
@@ -533,17 +711,21 @@
           fd.append("restore_pg", restorePG ? "true" : "false");
           res = await postMultipart("/api/backup/restore-upload", fd);
         }
-        host.innerHTML = "";
-        (res.logs || []).forEach(function (l) { appendBkLog("restore", l); });
-        api.toast("宿主机配置与数据已安全还原！");
+        (res.logs || []).forEach(function (l) {
+          openGlobalBkLogs("restore", l);
+        });
+        api.toast("宿主机配置与数据已安全还原！", "success");
+        if (res && res.restarting === true) {
+          openRestartGuideModal(res.new_entry_url || "");
+          return;
+        }
+        ui.closeModal("bk-modal-host");
         activeSubtab = "strategy";
         renderSubtabBody();
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove("hidden");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "先本地应急备份并执行还原";
+        ui.setButtonLoading(btn, false);
       }
     });
   }
