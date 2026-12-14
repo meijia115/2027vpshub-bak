@@ -353,15 +353,15 @@ jobs:
               }]')
           }
 
-          # 6 unpinned (latest) packages
+          # 5 unpinned (latest) packages
           sync_dual_arch_package "xray" "XTLS/Xray-core" ""
           sync_dual_arch_package "caddy" "caddyserver/caddy" ""
           sync_dual_arch_package "hysteria" "HyNetworks/hysteria" ""
-          sync_dual_arch_package "dae" "daeuniverse/dae" ""
           sync_dual_arch_package "openlist" "OpenListTeam/OpenList" ""
           sync_acme_tarball
 
-          # 3 pinned packages (teldrive pinned to 2.0.17; rclone freezes tgdrive/rclone latest paired release; php83 static FPM)
+          # 4 pinned packages (dae pinned to v1.1.0 for Debian 12 / Linux 6.1 compatibility; teldrive pinned to 2.0.17; rclone freezes tgdrive/rclone latest paired release; php83 static FPM)
+          sync_dual_arch_package "dae" "daeuniverse/dae" "v1.1.0" "pinned"
           sync_dual_arch_package "teldrive" "tgdrive/teldrive" "2.0.17" "pinned"
           sync_dual_arch_package "rclone" "tgdrive/rclone" "" "pinned"
           sync_php83_static
