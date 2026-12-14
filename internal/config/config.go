@@ -86,4 +86,10 @@ const (
 	SettingAria2RPCSecret = "aria2_rpc_secret_enc"
 	SettingAria2Dir       = "aria2_download_dir"
 	SettingOpenListPort   = "openlist_port"
+
+	SettingACMEEmail      = "acme_email"
+	SettingACMEDefaultCA  = "acme_default_ca"
+	SettingACMEGTSEABKid  = "acme_gts_eab_kid"
+	SettingACMEGTSEABHMAC = "acme_gts_eab_hmac_enc"
+	SettingACMEGTSRegDone = "acme_gts_registered"
 )

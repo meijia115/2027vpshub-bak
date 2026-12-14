@@ -15,6 +15,7 @@ import (
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/db"
 	"github.com/meijia115/2027vpshub/internal/sys"
+	"github.com/meijia115/2027vpshub/internal/webmgr"
 )
 
 type pendingTOTPEntry struct {
@@ -36,6 +37,8 @@ type Server struct {
 
 	appJobsMu      sync.Mutex
 	appJobs        map[string]bool
+	certJobsMu     sync.Mutex
+	certJobs       map[string]bool
 	manifestMu     sync.RWMutex
 	cachedManifest *appstore.DepsManifest
 }
@@ -51,7 +54,24 @@ func NewServer(paths config.Paths, store *db.Store, buildInfo config.BuildInfo) 
 		buildInfo:   buildInfo,
 		pendingTOTP: make(map[int64]pendingTOTPEntry),
 		appJobs:     make(map[string]bool),
+		certJobs:    make(map[string]bool),
 	}
+}
+
+func (s *Server) tryBeginCertJob(key string) bool {
+	s.certJobsMu.Lock()
+	defer s.certJobsMu.Unlock()
+	if s.certJobs[key] {
+		return false
+	}
+	s.certJobs[key] = true
+	return true
+}
+
+func (s *Server) endCertJob(key string) {
+	s.certJobsMu.Lock()
+	delete(s.certJobs, key)
+	s.certJobsMu.Unlock()
 }
 
 func (s *Server) tryBeginInstallJob(slug string) bool {
@@ -129,6 +149,8 @@ func (s *Server) Run(ctx context.Context) error {
 			Certificates: []tls.Certificate{cert},
 		},
 	}
+
+	webmgr.StartCertScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish)
 
 	errCh := make(chan error, 1)
 	go func() {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 )
@@ -21,12 +22,26 @@ type Runner interface {
 	Run(ctx context.Context, bin string, args ...string) (CommandResult, error)
 }
 
+// EnvRunner optionally extends Runner for commands requiring secret environment variables.
+type EnvRunner interface {
+	Runner
+	RunWithEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (CommandResult, error)
+}
+
 // ExecRunner is the production Runner backed by os/exec.CommandContext.
 type ExecRunner struct{}
 
 // Run executes bin with args directly without invoking a shell.
-func (ExecRunner) Run(ctx context.Context, bin string, args ...string) (CommandResult, error) {
+func (e ExecRunner) Run(ctx context.Context, bin string, args ...string) (CommandResult, error) {
+	return e.RunWithEnv(ctx, nil, bin, args...)
+}
+
+// RunWithEnv executes bin with args and extraEnv (KEY=VALUE) without invoking a shell.
+func (ExecRunner) RunWithEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (CommandResult, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

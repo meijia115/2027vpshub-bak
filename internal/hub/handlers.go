@@ -69,6 +69,18 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("GET /api/appstore/openlist", s.handleOpenListGet)
 	protected.HandleFunc("PUT /api/appstore/openlist", s.handleOpenListSave)
 
+	// Phase 3: Website Management + acme.sh Certificate Center + Caddy/Xray FSM
+	protected.HandleFunc("GET /api/sites", s.handleSitesList)
+	protected.HandleFunc("POST /api/sites", s.handleSitesCreate)
+	protected.HandleFunc("PUT /api/sites/{id}", s.handleSitesUpdate)
+	protected.HandleFunc("DELETE /api/sites/{id}", s.handleSitesDelete)
+	protected.HandleFunc("POST /api/sites/migrate-panel", s.handleSitesMigratePanel)
+	protected.HandleFunc("GET /api/sites/caddyfile", s.handleCaddyfilePreview)
+	protected.HandleFunc("GET /api/certs", s.handleCertsList)
+	protected.HandleFunc("POST /api/certs/issue", s.handleCertsIssue)
+	protected.HandleFunc("POST /api/certs/{id}/renew", s.handleCertsRenew)
+	protected.HandleFunc("DELETE /api/certs/{id}", s.handleCertsDelete)
+
 	mux.Handle("/api/", auth.RequireAuth(s.authMgr, auth.RequireCSRF(protected)))
 
 	return auth.SecurityHeaders(

@@ -109,6 +109,16 @@
           window.dispatchEvent(new CustomEvent("vpshub:appstore_done", { detail: JSON.parse(ev.data) }));
         } catch (_) {}
       });
+      eventSource.addEventListener("acme_log", function (ev) {
+        try {
+          window.dispatchEvent(new CustomEvent("vpshub:acme_log", { detail: JSON.parse(ev.data) }));
+        } catch (_) {}
+      });
+      eventSource.addEventListener("acme_done", function (ev) {
+        try {
+          window.dispatchEvent(new CustomEvent("vpshub:acme_done", { detail: JSON.parse(ev.data) }));
+        } catch (_) {}
+      });
     } catch (_) {}
   }
 
