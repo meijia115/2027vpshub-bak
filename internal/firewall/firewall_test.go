@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -196,6 +197,329 @@ func TestTrafficRebootAccumulationAndCircuitTrip(t *testing.T) {
 	}
 	if pauser.paused {
 		t.Fatal("expected keepalive unpaused after recovery")
+	}
+}
+
+type mockXrayCircuitCtrl struct {
+	suspendCalls int
+	restoreCalls int
+	suspendErr   error
+	restoreErr   error
+}
+
+func (m *mockXrayCircuitCtrl) SuspendProxyKeepPassthrough(_ context.Context) error {
+	m.suspendCalls++
+	return m.suspendErr
+}
+
+func (m *mockXrayCircuitCtrl) RestoreFromSuspend(_ context.Context) error {
+	m.restoreCalls++
+	return m.restoreErr
+}
+
+func TestTrafficCircuitBreakerPreserves443Panel(t *testing.T) {
+	store := newTestStore(t)
+	runner := &mockRunner{}
+	pauser := &fakePauser{}
+	xrayCtrl := &mockXrayCircuitCtrl{}
+
+	if err := store.SetSetting(config.SettingPanelMigrated443, "true", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveTrafficConfig(store, TrafficConfig{
+		Enabled:      true,
+		Iface:        "eth0",
+		LimitGB:      100,
+		ResetDay:     1,
+		AutoShutdown: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const gb = int64(1024 * 1024 * 1024)
+	now := time.Now().UTC()
+
+	if _, err := SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-1", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	st, err := SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-1", 105*gb, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TrippedAt == nil || xrayCtrl.suspendCalls != 1 {
+		t.Fatalf("expected trip with 1 suspend call, got tripped=%v suspendCalls=%d", st.TrippedAt, xrayCtrl.suspendCalls)
+	}
+
+	foundPassthrough := false
+	for _, svc := range st.TrippedServices {
+		if svc == "xray_passthrough" {
+			foundPassthrough = true
+		}
+	}
+	if !foundPassthrough {
+		t.Fatalf("expected xray_passthrough in tripped services, got %v", st.TrippedServices)
+	}
+	for _, c := range runner.calls {
+		if strings.Contains(c, "systemctl stop xray") {
+			t.Fatalf("must not call systemctl stop xray when 443 passthrough controller is active: %v", runner.calls)
+		}
+	}
+
+	if err := RecoverFromTripWithOptions(context.Background(), store, runner, pauser, xrayCtrl, RecoverOptions{BypassCurrentMonth: true}); err != nil {
+		t.Fatal(err)
+	}
+	if xrayCtrl.restoreCalls != 1 || pauser.paused {
+		t.Fatalf("expected 1 restore call and unpaused keepalive, got restoreCalls=%d paused=%v", xrayCtrl.restoreCalls, pauser.paused)
+	}
+}
+
+func TestTrafficRecoverPreventsImmediateRetrip(t *testing.T) {
+	store := newTestStore(t)
+	runner := &mockRunner{}
+	pauser := &fakePauser{}
+	xrayCtrl := &mockXrayCircuitCtrl{}
+
+	if err := SaveTrafficConfig(store, TrafficConfig{
+		Enabled:      true,
+		Iface:        "eth0",
+		LimitGB:      100,
+		ResetDay:     1,
+		AutoShutdown: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const gb = int64(1024 * 1024 * 1024)
+	now := time.Now().UTC()
+
+	if _, err := SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-1", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	st, err := SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-1", 105*gb, now.Add(time.Minute))
+	if err != nil || st.TrippedAt == nil {
+		t.Fatalf("expected initial trip, st=%+v err=%v", st, err)
+	}
+
+	if err := RecoverFromTripWithOptions(context.Background(), store, runner, pauser, xrayCtrl, RecoverOptions{BypassCurrentMonth: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner.calls = nil
+	xrayCtrl.suspendCalls = 0
+
+	// Sampling more traffic in the same month must NOT re-trip or poweroff.
+	st, err = SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-1", 115*gb, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.OverrideActive || st.TrippedAt != nil || xrayCtrl.suspendCalls != 0 {
+		t.Fatalf("expected override active and no re-trip, got override=%v tripped=%v suspendCalls=%d", st.OverrideActive, st.TrippedAt, xrayCtrl.suspendCalls)
+	}
+	for _, c := range runner.calls {
+		if strings.Contains(c, "poweroff") {
+			t.Fatalf("must not execute poweroff during current-month bypass: %v", runner.calls)
+		}
+	}
+
+	// Raising LimitGB above accumulated usage in SaveTrafficConfig clears the override.
+	if err := SaveTrafficConfig(store, TrafficConfig{
+		Enabled:      true,
+		Iface:        "eth0",
+		LimitGB:      200,
+		ResetDay:     1,
+		AutoShutdown: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stRaised, err := GetTrafficStatus(store, now)
+	if err != nil || stRaised.OverrideActive {
+		t.Fatalf("expected override cleared after raising limit_gb to 200GB, got override=%v err=%v", stRaised.OverrideActive, err)
+	}
+
+	// Re-arm override for current month, then verify next month automatically resumes protection.
+	if err := store.SetSetting(config.SettingTrafficOverrideMonth, ComputeMonthKey(now, 1), false); err != nil {
+		t.Fatal(err)
+	}
+	nextMonth := time.Date(now.Year(), now.Month(), 15, 12, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
+	if _, err := SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-2", 0, nextMonth); err != nil {
+		t.Fatal(err)
+	}
+	stNext, err := SampleAndEvaluateWithController(context.Background(), store, runner, pauser, xrayCtrl, "boot-2", 205*gb, nextMonth.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stNext.OverrideActive || stNext.TrippedAt == nil || xrayCtrl.suspendCalls != 1 {
+		t.Fatalf("expected circuit breaker to resume in next month, got override=%v tripped=%v suspendCalls=%d", stNext.OverrideActive, stNext.TrippedAt, xrayCtrl.suspendCalls)
+	}
+}
+
+func TestTrafficInterfaceSwitchResetsBaseline(t *testing.T) {
+	store := newTestStore(t)
+	runner := &mockRunner{}
+	pauser := &fakePauser{}
+
+	if err := SaveTrafficConfig(store, TrafficConfig{
+		Enabled:      true,
+		Iface:        "eth0",
+		LimitGB:      100,
+		ResetDay:     1,
+		AutoShutdown: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const gb = int64(1024 * 1024 * 1024)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	if _, err := SampleAndEvaluate(context.Background(), store, runner, pauser, "boot-1", 10*gb, now); err != nil {
+		t.Fatal(err)
+	}
+	st, err := SampleAndEvaluate(context.Background(), store, runner, pauser, "boot-1", 30*gb, now.Add(time.Minute))
+	if err != nil || st.AccumulatedTxBytes != 20*gb {
+		t.Fatalf("expected 20GB on eth0, got %d err=%v", st.AccumulatedTxBytes, err)
+	}
+
+	// Switch monitored interface from eth0 to ens3.
+	if err := SaveTrafficConfig(store, TrafficConfig{
+		Enabled:      true,
+		Iface:        "ens3",
+		LimitGB:      100,
+		ResetDay:     1,
+		AutoShutdown: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First sample on ens3 has a huge raw tx counter; accumulated bytes must NOT jump.
+	st, err = SampleAndEvaluate(context.Background(), store, runner, pauser, "boot-1", 500*gb, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.AccumulatedTxBytes != 20*gb || st.Iface != "ens3" || st.LastRawTxBytes != 500*gb || st.TrippedAt != nil {
+		t.Fatalf("unexpected state after iface switch: %+v", st)
+	}
+
+	// Subsequent traffic on ens3 accumulates normally from the new baseline.
+	st, err = SampleAndEvaluate(context.Background(), store, runner, pauser, "boot-1", 505*gb, now.Add(3*time.Minute))
+	if err != nil || st.AccumulatedTxBytes != 25*gb {
+		t.Fatalf("expected 25GB after +5GB on ens3, got %d err=%v", st.AccumulatedTxBytes, err)
+	}
+}
+
+func TestMigrated443DoesNotReopenTempPanelPort(t *testing.T) {
+	store := newTestStore(t)
+	runner := &mockRunner{}
+	_ = store.SetSetting(config.SettingPanelPort, "34567", false)
+	_ = store.SetSetting(config.SettingPanelMigrated443, "true", false)
+
+	if err := SeedSystemRules(store); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := ListRules(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rules {
+		if r.PortSpec == "34567" {
+			t.Fatalf("migrated 443 panel must not seed temp panel port 34567: %+v", r)
+		}
+	}
+
+	if err := ApplyChains(context.Background(), store, runner); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range runner.calls {
+		if strings.Contains(c, "--dport 34567") {
+			t.Fatalf("migrated 443 panel must not reopen temp panel port 34567 in iptables: %v", runner.calls)
+		}
+	}
+}
+
+func TestDeadManBlocksConcurrentPendingAndRecoversExpired(t *testing.T) {
+	store := newTestStore(t)
+	runner := &mockRunner{}
+	rm := NewRollbackManager(store, runner)
+	rm.SetTimeoutForTest(5 * time.Second)
+
+	snap1, err := CreateRule(context.Background(), store, rm, Rule{
+		Protocol: "tcp", PortSpec: "8080", SourceCIDR: "0.0.0.0/0", IPVersion: "both", Action: "ACCEPT", Comment: "first", Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("first CreateRule failed: %v", err)
+	}
+
+	// Concurrent pending rule change must be rejected instead of silently confirming snap1.
+	if _, err := CreateRule(context.Background(), store, rm, Rule{
+		Protocol: "tcp", PortSpec: "9090", SourceCIDR: "0.0.0.0/0", IPVersion: "both", Action: "ACCEPT", Comment: "second", Enabled: true,
+	}); err == nil || !strings.Contains(err.Error(), "待确认") {
+		t.Fatalf("expected concurrent pending block error, got: %v", err)
+	}
+
+	rules, _ := ListRules(store)
+	for _, r := range rules {
+		if r.PortSpec == "9090" {
+			t.Fatal("blocked concurrent rule 9090 must not be inserted")
+		}
+	}
+
+	if err := rm.Confirm(snap1.Token); err != nil {
+		t.Fatalf("Confirm snap1 failed: %v", err)
+	}
+
+	// Simulate an expired pending snapshot left over from a restart.
+	baselineRules, err := ListRules(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselineJSON, err := json.Marshal(baselineRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`
+		INSERT INTO firewall_rules (protocol, port_spec, source_cidr, ip_version, action, comment, is_system, enabled, sort_order)
+		VALUES ('tcp', '7070', '0.0.0.0/0', 'both', 'ACCEPT', 'unconfirmed', 0, 1, 100)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	expiredAt := time.Now().UTC().Add(-1 * time.Minute)
+	if _, err := store.DB().Exec(`
+		INSERT INTO firewall_snapshots (token, ipv4_rules_dump, ipv6_rules_dump, db_rules_json, status, expires_at)
+		VALUES ('expired-tok-1', '', '', ?, 'pending', ?)
+	`, string(baselineJSON), expiredAt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also insert an unexpired pending snapshot to verify timer re-arming.
+	unexpiredAt := time.Now().UTC().Add(80 * time.Millisecond)
+	if _, err := store.DB().Exec(`
+		INSERT INTO firewall_snapshots (token, ipv4_rules_dump, ipv6_rules_dump, db_rules_json, status, expires_at)
+		VALUES ('unexpired-tok-2', '', '', ?, 'pending', ?)
+	`, string(baselineJSON), unexpiredAt); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := rm.RecoverPendingSnapshots(context.Background()); err != nil {
+		t.Fatalf("RecoverPendingSnapshots failed: %v", err)
+	}
+
+	var stExpired string
+	_ = store.DB().QueryRow(`SELECT status FROM firewall_snapshots WHERE token = 'expired-tok-1'`).Scan(&stExpired)
+	if stExpired != "rolled_back" {
+		t.Fatalf("expected expired-tok-1 rolled_back immediately, got %s", stExpired)
+	}
+
+	rulesAfter, _ := ListRules(store)
+	for _, r := range rulesAfter {
+		if r.PortSpec == "7070" {
+			t.Fatal("expected unconfirmed port 7070 removed by RecoverPendingSnapshots")
+		}
+	}
+
+	time.Sleep(160 * time.Millisecond)
+	var stUnexpired string
+	_ = store.DB().QueryRow(`SELECT status FROM firewall_snapshots WHERE token = 'unexpired-tok-2'`).Scan(&stUnexpired)
+	if stUnexpired != "rolled_back" {
+		t.Fatalf("expected unexpired-tok-2 rolled_back after re-armed timer, got %s", stUnexpired)
 	}
 }
 

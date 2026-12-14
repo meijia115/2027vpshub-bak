@@ -27,6 +27,28 @@ type pendingTOTPEntry struct {
 	ExpiresAt time.Time
 }
 
+type xrayCircuitAdapter struct {
+	paths  config.Paths
+	store  *db.Store
+	runner sys.Runner
+}
+
+func (a xrayCircuitAdapter) SuspendProxyKeepPassthrough(ctx context.Context) error {
+	return nodemgr.SuspendXrayForCircuitBreaker(ctx, a.paths, a.store, a.runner)
+}
+
+func (a xrayCircuitAdapter) RestoreFromSuspend(ctx context.Context) error {
+	return nodemgr.RestoreXrayAfterCircuitBreaker(ctx, a.paths, a.store, a.runner)
+}
+
+func (s *Server) xrayCircuitCtrl() firewall.XrayCircuitController {
+	return xrayCircuitAdapter{
+		paths:  s.paths,
+		store:  s.store,
+		runner: s.runner,
+	}
+}
+
 // Server serves the VPS Hub HTTPS control plane and API.
 type Server struct {
 	paths        config.Paths
@@ -197,9 +219,20 @@ func (s *Server) Run(ctx context.Context) error {
 		},
 	}
 
+	syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	if rbErr := s.fwRollback.RecoverPendingSnapshots(syncCtx); rbErr != nil {
+		log.Printf("warning: failed to recover pending firewall snapshots on startup: %v", rbErr)
+	}
+	if sys.CommandExists("iptables") {
+		if fwErr := firewall.ApplyChains(syncCtx, s.store, s.runner); fwErr != nil {
+			log.Printf("warning: failed to sync firewall chains on startup: %v", fwErr)
+		}
+	}
+	cancel()
+
 	webmgr.StartCertScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish)
 	nodemgr.StartDaeProbeScheduler(ctx, s.store)
-	firewall.StartTrafficMonitor(ctx, s.store, s.runner, s.keepaliveEng)
+	firewall.StartTrafficMonitorWithController(ctx, s.store, s.runner, s.keepaliveEng, s.xrayCircuitCtrl())
 	s.keepaliveEng.StartScheduler(ctx)
 	backup.StartBackupScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish, s.buildInfo.Version)
 

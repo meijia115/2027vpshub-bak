@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -184,6 +185,274 @@ func parseVLESSencOutput(out string) (decryption, encryption string, err error) 
 	return "", "", fmt.Errorf("failed to parse xray vlessenc output: %s", out)
 }
 
+// XrayPresetRequest configures read-only Xray Reality preset generation.
+type XrayPresetRequest struct {
+	Profile        string `json:"profile"`
+	TargetMode     string `json:"target_mode"`
+	ExternalTarget string `json:"external_target"`
+	EnablePQ       bool   `json:"enable_pq"`
+}
+
+// XrayPresetResult contains a ready-to-edit Xray Reality draft config and explanations.
+type XrayPresetResult struct {
+	Config       XrayConfigView `json:"config"`
+	Profile      string         `json:"profile"`
+	ProfileLabel string         `json:"profile_label"`
+	TargetSource string         `json:"target_source"`
+	Notes        []string       `json:"notes"`
+	Warnings     []string       `json:"warnings,omitempty"`
+}
+
+// RecommendedExternalRealityTargets returns curated TLS 1.3 + HTTP/2 external Reality targets.
+func RecommendedExternalRealityTargets() []string {
+	return []string{
+		"www.microsoft.com:443",
+		"addons.mozilla.org:443",
+		"www.apple.com:443",
+		"aws.amazon.com:443",
+	}
+}
+
+// GenerateXrayRecommendedPreset builds a read-only official anti-censorship Xray Reality draft
+// without modifying SQLite, disk config files, or running services.
+func GenerateXrayRecommendedPreset(ctx context.Context, store *db.Store, runner sys.Runner, req XrayPresetRequest) (*XrayPresetResult, error) {
+	if runner == nil {
+		runner = sys.ExecRunner{}
+	}
+
+	profile := strings.ToLower(strings.TrimSpace(req.Profile))
+	if profile == "" {
+		profile = "vision"
+	}
+	if profile != "vision" && profile != "xhttp" {
+		return nil, fmt.Errorf("不支持的 Xray 预设方案: %s（仅支持 vision 或 xhttp）", req.Profile)
+	}
+
+	targetMode := strings.ToLower(strings.TrimSpace(req.TargetMode))
+	if targetMode == "" {
+		targetMode = "auto"
+	}
+	if targetMode != "auto" && targetMode != "local" && targetMode != "external" {
+		return nil, fmt.Errorf("不支持的伪装目标模式: %s（仅支持 auto / local / external）", req.TargetMode)
+	}
+
+	privKey, pubKey, err := GenerateX25519Keypair()
+	if err != nil {
+		return nil, err
+	}
+	var sidRaw [8]byte
+	if _, err := rand.Read(sidRaw[:]); err != nil {
+		return nil, fmt.Errorf("generate shortId: %w", err)
+	}
+	shortID := hex.EncodeToString(sidRaw[:])
+
+	uuid, err := GenerateUUIDv4()
+	if err != nil {
+		return nil, fmt.Errorf("generate uuid: %w", err)
+	}
+
+	var (
+		localSiteID int64
+		localDomain string
+		foundLocal  bool
+	)
+	if store != nil && targetMode != "external" {
+		localSiteID, localDomain, foundLocal = findCertifiedLocalSite(store)
+	}
+
+	var (
+		realityTarget string
+		siteIDPtr     *int64
+		realityXver   int
+		serverNames   []string
+		targetSource  string
+	)
+	if (targetMode == "auto" && foundLocal) || targetMode == "local" {
+		if !foundLocal {
+			return nil, errors.New("未找到已启用且拥有有效证书的本地站点，请先在「网站管理」建站并签发证书，或切换为外部伪装目标")
+		}
+		idCopy := localSiteID
+		realityTarget = "127.0.0.1:8443"
+		siteIDPtr = &idCopy
+		realityXver = 1
+		serverNames = []string{localDomain}
+		targetSource = "local_site"
+	} else {
+		extTarget, sniHost := normalizeExternalRealityTarget(req.ExternalTarget)
+		realityTarget = extTarget
+		realityXver = 0
+		serverNames = []string{sniHost}
+		targetSource = "external_sni"
+	}
+
+	cfg := XrayConfigView{
+		Enabled:             true,
+		ListenPort:          443,
+		RealityTarget:       realityTarget,
+		RealityTargetSiteID: siteIDPtr,
+		RealityXver:         realityXver,
+		ServerNames:         serverNames,
+		AllowEmptySNI:       false,
+		PrivateKey:          privKey,
+		HasPrivateKey:       true,
+		PublicKey:           pubKey,
+		ShortIDs:            []string{shortID},
+		MaxTimeDiff:         60000,
+		Sniffing: SniffingConfig{
+			Enabled:      true,
+			DestOverride: []string{"http", "tls", "quic"},
+			RouteOnly:    true,
+		},
+		Routing: XrayRoutingConfig{
+			DomainStrategy: "IPIfNonMatch",
+			BlockPrivate:   true,
+			BlockAds:       true,
+		},
+		FreedomDomainStrategy: "AsIs",
+	}
+
+	var profileLabel string
+	switch profile {
+	case "vision":
+		cfg.Transport = "raw"
+		cfg.Users = []XrayUser{{
+			UUID:        uuid,
+			Email:       "user1@vpshub",
+			Flow:        "xtls-rprx-vision",
+			Fingerprint: "chrome",
+			SpiderX:     "/",
+			Enabled:     true,
+		}}
+		profileLabel = "VLESS + Reality + XTLS-Vision（官方主力推荐）"
+	case "xhttp":
+		var pathRaw [6]byte
+		if _, err := rand.Read(pathRaw[:]); err != nil {
+			return nil, fmt.Errorf("generate xhttp path: %w", err)
+		}
+		cfg.Transport = "xhttp"
+		cfg.XHTTPConfig = XHTTPConfig{
+			Mode:          "auto",
+			Path:          "/" + hex.EncodeToString(pathRaw[:]),
+			XPaddingBytes: "100-1000",
+		}
+		cfg.Users = []XrayUser{{
+			UUID:        uuid,
+			Email:       "user1@vpshub",
+			Flow:        "",
+			Fingerprint: "chrome",
+			SpiderX:     "/",
+			Enabled:     true,
+		}}
+		profileLabel = "VLESS + Reality + XHTTP（强穿透推荐）"
+	}
+
+	var warnings []string
+	if req.EnablePQ {
+		if seed, verify, mErr := GenerateMLDSA65(ctx, runner); mErr == nil {
+			cfg.MLDSA65Seed = seed
+			cfg.HasMLDSA65Seed = true
+			cfg.MLDSA65Verify = verify
+		} else {
+			warnings = append(warnings, "未能自动生成 ML-DSA-65 后量子密钥（请确认已安装最新 Xray 核心后在表单手动生成）: "+mErr.Error())
+		}
+		if dec, enc, vErr := GenerateVLESSKeys(ctx, runner); vErr == nil {
+			cfg.VLESSDecryption = dec
+			cfg.HasVLESSDecryption = true
+			cfg.VLESSEncryption = enc
+		} else {
+			warnings = append(warnings, "未能自动生成 VLESS Encryption 密钥（请确认已安装最新 Xray 核心后在表单手动生成）: "+vErr.Error())
+		}
+	}
+
+	if !isXrayBinaryAvailable() {
+		warnings = append(warnings, "未检测到 Xray 核心，请先前往「软件商店」安装后再保存启用")
+	}
+
+	notes := []string{
+		fmt.Sprintf("已采用 %s 方案，默认启用 Chrome uTLS 指纹、16 位随机 ShortID 与 60s 时间容差防重放", profileLabel),
+	}
+	if targetSource == "local_site" {
+		notes = append(notes, fmt.Sprintf("伪装回落目标已自动绑定本地有证站点 %s (127.0.0.1:8443, xver=1)，与 Caddy 协同防探测", localDomain))
+	} else {
+		notes = append(notes, fmt.Sprintf("伪装目标已设为外部 TLS 1.3 站点 %s (SNI: %s, xver=0)", realityTarget, serverNames[0]))
+	}
+	notes = append(notes,
+		"已开启路由防私网探测 (geoip:private) 与广告拦截 (geosite:category-ads-all)",
+		"参数已填入表单草稿，尚未影响运行中的节点，确认后请点击「保存并生效」",
+	)
+
+	return &XrayPresetResult{
+		Config:       cfg,
+		Profile:      profile,
+		ProfileLabel: profileLabel,
+		TargetSource: targetSource,
+		Notes:        notes,
+		Warnings:     warnings,
+	}, nil
+}
+
+func findCertifiedLocalSite(store *db.Store) (int64, string, bool) {
+	type candidate struct {
+		id       int64
+		domain   string
+		certPath string
+		keyPath  string
+	}
+	rows, err := store.DB().Query(`
+		SELECT s.id, s.domain, c.cert_path, c.key_path
+		FROM sites s
+		JOIN certificates c ON c.domain = CASE WHEN s.cert_domain != '' THEN s.cert_domain ELSE s.domain END
+		WHERE s.enabled = 1
+		ORDER BY s.is_panel ASC, s.id ASC
+	`)
+	if err != nil {
+		return 0, "", false
+	}
+	var items []candidate
+	for rows.Next() {
+		var c candidate
+		if scanErr := rows.Scan(&c.id, &c.domain, &c.certPath, &c.keyPath); scanErr == nil {
+			items = append(items, c)
+		}
+	}
+	_ = rows.Close()
+
+	for _, c := range items {
+		if fileExistsSimple(c.certPath) && fileExistsSimple(c.keyPath) {
+			return c.id, c.domain, true
+		}
+	}
+	return 0, "", false
+}
+
+func normalizeExternalRealityTarget(raw string) (target, sniHost string) {
+	ext := strings.TrimSpace(raw)
+	if ext == "" {
+		ext = "www.microsoft.com:443"
+	}
+	if host, port, err := net.SplitHostPort(ext); err == nil && host != "" {
+		if port == "" {
+			port = "443"
+		}
+		cleanHost := strings.Trim(host, "[]")
+		return net.JoinHostPort(cleanHost, port), cleanHost
+	}
+	cleanHost := strings.Trim(ext, "[]")
+	return net.JoinHostPort(cleanHost, "443"), cleanHost
+}
+
+func fileExistsSimple(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func isXrayBinaryAvailable() bool {
+	return fileExistsSimple("/usr/local/bin/xray") || sys.CommandExists("xray")
+}
+
 // GetXrayConfig loads Xray configuration & users (masking encrypted server private secrets).
 func GetXrayConfig(store *db.Store) (XrayConfigView, error) {
 	view := defaultXrayConfigView()
@@ -278,7 +547,12 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 		return XrayConfigView{}, fmt.Errorf("Xray 配置预校验失败（未修改数据库或 Caddy 状态）: %w", err)
 	}
 
-	// Persist config and users inside SQLite
+	// Persist config and users inside SQLite (snapshot prior DB state for atomic rollback on service failure)
+	oldSnap, snapErr := snapshotXrayDB(store)
+	if snapErr != nil {
+		return XrayConfigView{}, snapErr
+	}
+
 	privEnc := ""
 	if privPlain != "" {
 		privEnc, err = store.Encrypt(privPlain)
@@ -414,6 +688,10 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 		ReloadService: "xray",
 		ReloadAction:  "restart",
 	}); err != nil {
+		_ = restoreXrayDB(store, oldSnap)
+		if isStateB {
+			_, _ = webmgr.SyncCaddyfile(ctx, paths, store, runner)
+		}
 		return XrayConfigView{}, err
 	}
 
@@ -424,6 +702,114 @@ func SaveXrayConfig(ctx context.Context, paths config.Paths, store *db.Store, ru
 	}
 
 	return GetXrayConfig(store)
+}
+
+// SuspendXrayForCircuitBreaker switches Xray to cold-start 443->8443 passthrough and Caddy to State A
+// without stopping the xray service or mutating xray_config.enabled in SQLite.
+func SuspendXrayForCircuitBreaker(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner) error {
+	if runner == nil {
+		runner = sys.ExecRunner{}
+	}
+	jsonBytes, err := renderColdStartPassthroughJSON(443)
+	if err != nil {
+		return err
+	}
+	if err := applyXrayConfigBytes(ctx, paths, runner, jsonBytes); err != nil {
+		return err
+	}
+	if err := webmgr.SyncCaddyfileWithState(ctx, paths, store, runner, webmgr.FSMState{
+		Mode:                 "state_a",
+		ProxyProtocol1278443: false,
+	}); err != nil {
+		return fmt.Errorf("熔断切换 Caddy 至状态 A 失败: %w", err)
+	}
+	return nil
+}
+
+// RestoreXrayAfterCircuitBreaker restores Xray and Caddy from SQLite xray_config/xray_users after circuit recovery.
+func RestoreXrayAfterCircuitBreaker(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner) error {
+	if runner == nil {
+		runner = sys.ExecRunner{}
+	}
+	cfg, err := GetXrayConfig(store)
+	if err != nil {
+		return err
+	}
+	if !cfg.Enabled {
+		return SuspendXrayForCircuitBreaker(ctx, paths, store, runner)
+	}
+
+	privPlain, seedPlain, decPlain, sErr := loadExistingXraySecrets(store)
+	if sErr != nil && !errors.Is(sErr, sql.ErrNoRows) {
+		return sErr
+	}
+	if privPlain == "" {
+		return errors.New("恢复 Xray 配置失败：缺少已保存的 Reality PrivateKey")
+	}
+
+	jsonBytes, err := RenderXrayConfigJSON(cfg, privPlain, seedPlain, decPlain)
+	if err != nil {
+		return err
+	}
+
+	isStateB := cfg.RealityTarget == "127.0.0.1:8443" && cfg.RealityXver == 1
+	if isStateB {
+		if _, err := webmgr.SyncCaddyfile(ctx, paths, store, runner); err != nil {
+			return fmt.Errorf("切换 Caddy 至状态 B 失败: %w", err)
+		}
+	}
+	if err := applyXrayConfigBytes(ctx, paths, runner, jsonBytes); err != nil {
+		return err
+	}
+	if !isStateB {
+		if _, err := webmgr.SyncCaddyfile(ctx, paths, store, runner); err != nil {
+			return fmt.Errorf("Xray 已恢复，但同步 Caddy 状态 A 失败: %w", err)
+		}
+	}
+	return nil
+}
+
+func applyXrayConfigBytes(ctx context.Context, paths config.Paths, runner sys.Runner, jsonBytes []byte) error {
+	return sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
+		TargetPath: paths.XrayConfigPath,
+		Content:    jsonBytes,
+		Mode:       0600,
+		ValidateCmd: func(tmp string) (string, []string) {
+			return "/usr/local/bin/xray", []string{"run", "-test", "-format", "json", "-config", tmp}
+		},
+		ReloadService: "xray",
+		ReloadAction:  "restart",
+	})
+}
+
+func renderColdStartPassthroughJSON(port int) ([]byte, error) {
+	if port <= 0 || port > 65535 {
+		port = 443
+	}
+	cold := map[string]any{
+		"log": map[string]any{"loglevel": "warning"},
+		"inbounds": []map[string]any{
+			{
+				"tag":      "coldstart-443",
+				"port":     port,
+				"protocol": "dokodemo-door",
+				"settings": map[string]any{
+					"address":        "127.0.0.1",
+					"port":           8443,
+					"network":        "tcp",
+					"followRedirect": false,
+				},
+			},
+		},
+		"outbounds": []map[string]any{
+			{"tag": "direct", "protocol": "freedom"},
+		},
+	}
+	out, err := json.MarshalIndent(cold, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 func validateXrayConfigBytes(ctx context.Context, runner sys.Runner, jsonBytes []byte) error {
@@ -459,26 +845,7 @@ func validateXrayConfigBytes(ctx context.Context, runner sys.Runner, jsonBytes [
 // RenderXrayConfigJSON builds the complete 2026 Xray-core JSON configuration.
 func RenderXrayConfigJSON(cfg XrayConfigView, privKey, mldsaSeed, vlessDecryption string) ([]byte, error) {
 	if !cfg.Enabled {
-		cold := map[string]any{
-			"log": map[string]any{"loglevel": "warning"},
-			"inbounds": []map[string]any{
-				{
-					"tag":      "coldstart-443",
-					"port":     cfg.ListenPort,
-					"protocol": "dokodemo-door",
-					"settings": map[string]any{
-						"address": "127.0.0.1",
-						"port":    8443,
-						"network": "tcp",
-					},
-				},
-			},
-			"outbounds": []map[string]any{
-				{"tag": "direct", "protocol": "freedom"},
-			},
-		}
-		out, err := json.MarshalIndent(cold, "", "  ")
-		return append(out, '\n'), err
+		return renderColdStartPassthroughJSON(cfg.ListenPort)
 	}
 
 	clients := make([]map[string]any, 0, len(cfg.Users))
@@ -764,6 +1131,7 @@ func normalizeAndValidateXray(store *db.Store, req XrayConfigView) (XrayConfigVi
 	}
 
 	// Non-raw transports must clear flow
+	enabledUsers := 0
 	for i := range req.Users {
 		req.Users[i].UUID = strings.TrimSpace(req.Users[i].UUID)
 		req.Users[i].Email = strings.TrimSpace(req.Users[i].Email)
@@ -772,6 +1140,12 @@ func normalizeAndValidateXray(store *db.Store, req XrayConfigView) (XrayConfigVi
 		} else if req.Users[i].Flow == "" {
 			req.Users[i].Flow = "xtls-rprx-vision"
 		}
+		if req.Users[i].Enabled {
+			enabledUsers++
+		}
+	}
+	if req.Enabled && enabledUsers == 0 {
+		return req, "", "", "", errors.New("启用 Xray Reality 前请至少添加并启用一个客户端用户")
 	}
 
 	// Target & xver coupling
@@ -944,4 +1318,150 @@ func formatHostForURI(host string) string {
 		return "[" + host + "]"
 	}
 	return host
+}
+
+type xrayUserRow struct {
+	uuid        string
+	email       string
+	flow        string
+	fingerprint string
+	spiderX     string
+	enabled     int
+	createdAt   time.Time
+}
+
+type xrayDBSnapshot struct {
+	exists                bool
+	enabled               int
+	transport             string
+	listenPort            int
+	realityTarget         string
+	realityTargetSiteID   sql.NullInt64
+	realityXver           int
+	serverNamesJSON       string
+	allowEmptySNI         int
+	privateKeyEnc         string
+	publicKey             string
+	shortIDsJSON          string
+	mldsa65SeedEnc        string
+	mldsa65Verify         string
+	vlessDecryptionEnc    string
+	vlessEncryption       string
+	minClientVer          string
+	maxTimeDiff           int64
+	limitFallbackUpload   int64
+	limitFallbackDownload int64
+	xhttpConfigJSON       string
+	grpcConfigJSON        string
+	sniffingJSON          string
+	routingJSON           string
+	freedomDomainStrategy string
+	users                 []xrayUserRow
+}
+
+func snapshotXrayDB(store *db.Store) (xrayDBSnapshot, error) {
+	var s xrayDBSnapshot
+	err := store.DB().QueryRow(`
+		SELECT enabled, transport, listen_port, reality_target, reality_target_site_id, reality_xver,
+		       server_names_json, allow_empty_sni, private_key_enc, public_key, short_ids_json,
+		       mldsa65_seed_enc, mldsa65_verify, vless_decryption_enc, vless_encryption,
+		       min_client_ver, max_time_diff, limit_fallback_upload, limit_fallback_download,
+		       xhttp_config_json, grpc_config_json, sniffing_json, routing_json, freedom_domain_strategy
+		FROM xray_config WHERE id = 1
+	`).Scan(&s.enabled, &s.transport, &s.listenPort, &s.realityTarget, &s.realityTargetSiteID, &s.realityXver,
+		&s.serverNamesJSON, &s.allowEmptySNI, &s.privateKeyEnc, &s.publicKey, &s.shortIDsJSON,
+		&s.mldsa65SeedEnc, &s.mldsa65Verify, &s.vlessDecryptionEnc, &s.vlessEncryption,
+		&s.minClientVer, &s.maxTimeDiff, &s.limitFallbackUpload, &s.limitFallbackDownload,
+		&s.xhttpConfigJSON, &s.grpcConfigJSON, &s.sniffingJSON, &s.routingJSON, &s.freedomDomainStrategy)
+	if err == nil {
+		s.exists = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return s, err
+	}
+
+	rows, uErr := store.DB().Query(`SELECT uuid, email, flow, fingerprint, spider_x, enabled, created_at FROM xray_users ORDER BY id ASC`)
+	if uErr != nil {
+		return s, uErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u xrayUserRow
+		if scanErr := rows.Scan(&u.uuid, &u.email, &u.flow, &u.fingerprint, &u.spiderX, &u.enabled, &u.createdAt); scanErr != nil {
+			return s, scanErr
+		}
+		s.users = append(s.users, u)
+	}
+	return s, rows.Err()
+}
+
+func restoreXrayDB(store *db.Store, s xrayDBSnapshot) error {
+	tx, err := store.DB().Begin()
+	if err != nil {
+		return err
+	}
+	if !s.exists {
+		_, _ = tx.Exec(`DELETE FROM xray_config WHERE id = 1`)
+	} else {
+		var siteIDVal any
+		if s.realityTargetSiteID.Valid {
+			siteIDVal = s.realityTargetSiteID.Int64
+		}
+		_, err = tx.Exec(`
+			INSERT INTO xray_config (
+				id, enabled, transport, listen_port, reality_target, reality_target_site_id, reality_xver,
+				server_names_json, allow_empty_sni, private_key_enc, public_key, short_ids_json,
+				mldsa65_seed_enc, mldsa65_verify, vless_decryption_enc, vless_encryption,
+				min_client_ver, max_time_diff, limit_fallback_upload, limit_fallback_download,
+				xhttp_config_json, grpc_config_json, sniffing_json, routing_json, freedom_domain_strategy, updated_at
+			) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(id) DO UPDATE SET
+				enabled = excluded.enabled,
+				transport = excluded.transport,
+				listen_port = excluded.listen_port,
+				reality_target = excluded.reality_target,
+				reality_target_site_id = excluded.reality_target_site_id,
+				reality_xver = excluded.reality_xver,
+				server_names_json = excluded.server_names_json,
+				allow_empty_sni = excluded.allow_empty_sni,
+				private_key_enc = excluded.private_key_enc,
+				public_key = excluded.public_key,
+				short_ids_json = excluded.short_ids_json,
+				mldsa65_seed_enc = excluded.mldsa65_seed_enc,
+				mldsa65_verify = excluded.mldsa65_verify,
+				vless_decryption_enc = excluded.vless_decryption_enc,
+				vless_encryption = excluded.vless_encryption,
+				min_client_ver = excluded.min_client_ver,
+				max_time_diff = excluded.max_time_diff,
+				limit_fallback_upload = excluded.limit_fallback_upload,
+				limit_fallback_download = excluded.limit_fallback_download,
+				xhttp_config_json = excluded.xhttp_config_json,
+				grpc_config_json = excluded.grpc_config_json,
+				sniffing_json = excluded.sniffing_json,
+				routing_json = excluded.routing_json,
+				freedom_domain_strategy = excluded.freedom_domain_strategy,
+				updated_at = CURRENT_TIMESTAMP
+		`, s.enabled, s.transport, s.listenPort, s.realityTarget, siteIDVal, s.realityXver,
+			s.serverNamesJSON, s.allowEmptySNI, s.privateKeyEnc, s.publicKey, s.shortIDsJSON,
+			s.mldsa65SeedEnc, s.mldsa65Verify, s.vlessDecryptionEnc, s.vlessEncryption,
+			s.minClientVer, s.maxTimeDiff, s.limitFallbackUpload, s.limitFallbackDownload,
+			s.xhttpConfigJSON, s.grpcConfigJSON, s.sniffingJSON, s.routingJSON, s.freedomDomainStrategy)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM xray_users`); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	for _, u := range s.users {
+		if _, err := tx.Exec(`
+			INSERT INTO xray_users (uuid, email, flow, fingerprint, spider_x, enabled, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, u.uuid, u.email, u.flow, u.fingerprint, u.spiderX, u.enabled, u.createdAt); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }

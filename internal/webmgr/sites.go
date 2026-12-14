@@ -244,7 +244,24 @@ func DeleteSite(ctx context.Context, paths config.Paths, store *db.Store, runner
 		return fmt.Errorf("删除站点失败（可能仍存在外键引用）: %w", err)
 	}
 	if _, syncErr := SyncCaddyfile(ctx, paths, store, runner); syncErr != nil {
-		return fmt.Errorf("站点已从数据库移除，但重载 Caddy 失败: %w", syncErr)
+		isPanelInt := 0
+		if site.IsPanel {
+			isPanelInt = 1
+		}
+		enabledInt := 0
+		if site.Enabled {
+			enabledInt = 1
+		}
+		if _, rbErr := store.DB().Exec(`
+			INSERT INTO sites (
+				id, domain, site_type, root_path, upstream_url, php_fpm_sock,
+				cert_domain, extra_caddy_snippet, is_panel, enabled, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, site.ID, site.Domain, site.SiteType, site.RootPath, site.UpstreamURL, site.PHPFpmSock,
+			site.CertDomain, site.ExtraCaddySnippet, isPanelInt, enabledInt, site.CreatedAt, site.UpdatedAt); rbErr != nil {
+			return fmt.Errorf("重载 Caddy 失败 (%v) 且回滚站点记录失败: %w", syncErr, rbErr)
+		}
+		return fmt.Errorf("重载 Caddy 失败，已回滚站点删除: %w", syncErr)
 	}
 	return nil
 }
@@ -313,6 +330,7 @@ func MigratePanelTo443(ctx context.Context, paths config.Paths, store *db.Store,
 		if err := store.SetSetting(config.SettingPanelMigrated443, "true", false); err != nil {
 			return "", err
 		}
+		_, _ = store.DB().Exec(`DELETE FROM firewall_rules WHERE protocol = 'tcp' AND port_spec = ? AND is_system = 1`, panelPort)
 		removeTempPortFromFirewall(ctx, runner, panelPort)
 	}
 

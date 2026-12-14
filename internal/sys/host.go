@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -17,26 +18,33 @@ import (
 
 // HostInfo describes runtime hardware, OS, kernel, and networking properties.
 type HostInfo struct {
-	Hostname      string `json:"hostname"`
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
-	KernelVersion string `json:"kernel_version"`
-	HasBTF        bool   `json:"has_btf"`
-	IsContainer   bool   `json:"is_container"`
-	TotalRAMMB    int64  `json:"total_ram_mb"`
-	AvailRAMMB    int64  `json:"avail_ram_mb"`
-	TotalSwapMB   int64  `json:"total_swap_mb"`
-	PublicIPv4    string `json:"public_ipv4"`
-	PublicIPv6    string `json:"public_ipv6"`
-	DefaultIface  string `json:"default_iface"`
-	SSHPort       int    `json:"ssh_port"`
-	BootID        string `json:"boot_id"`
+	Hostname      string  `json:"hostname"`
+	OS            string  `json:"os"`
+	Arch          string  `json:"arch"`
+	KernelVersion string  `json:"kernel_version"`
+	HasBTF        bool    `json:"has_btf"`
+	IsContainer   bool    `json:"is_container"`
+	CPUCores      int     `json:"cpu_cores"`
+	CPUUsagePct   float64 `json:"cpu_usage_pct"`
+	LoadAvg1      float64 `json:"load_avg_1"`
+	TotalRAMMB    int64   `json:"total_ram_mb"`
+	AvailRAMMB    int64   `json:"avail_ram_mb"`
+	TotalSwapMB   int64   `json:"total_swap_mb"`
+	DiskTotalMB   int64   `json:"disk_total_mb"`
+	DiskUsedMB    int64   `json:"disk_used_mb"`
+	UptimeSec     int64   `json:"uptime_sec"`
+	PublicIPv4    string  `json:"public_ipv4"`
+	PublicIPv6    string  `json:"public_ipv6"`
+	DefaultIface  string  `json:"default_iface"`
+	SSHPort       int     `json:"ssh_port"`
+	BootID        string  `json:"boot_id"`
 }
 
 // CollectHostInfo probes host capabilities safely without failing on missing optional sysfs files.
 func CollectHostInfo(ctx context.Context) HostInfo {
 	hostname, _ := os.Hostname()
 	totalRAM, availRAM, totalSwap := readMemInfoMB()
+	diskTotal, diskUsed := readRootDiskMB()
 	ipv4, ipv6 := DetectPublicIPs(ctx)
 
 	return HostInfo{
@@ -46,15 +54,116 @@ func CollectHostInfo(ctx context.Context) HostInfo {
 		KernelVersion: readKernelVersion(),
 		HasBTF:        fileExists("/sys/kernel/btf/vmlinux"),
 		IsContainer:   detectContainer(),
+		CPUCores:      runtime.NumCPU(),
+		CPUUsagePct:   readCPUUsagePct(ctx),
+		LoadAvg1:      readLoadAvg1(),
 		TotalRAMMB:    totalRAM,
 		AvailRAMMB:    availRAM,
 		TotalSwapMB:   totalSwap,
+		DiskTotalMB:   diskTotal,
+		DiskUsedMB:    diskUsed,
+		UptimeSec:     readUptimeSec(),
 		PublicIPv4:    ipv4,
 		PublicIPv6:    ipv6,
 		DefaultIface:  DetectDefaultInterface(),
 		SSHPort:       DetectSSHPort(),
 		BootID:        GetBootID(),
 	}
+}
+
+func readLoadAvg1() float64 {
+	data, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func readUptimeSec() int64 {
+	data, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return int64(v)
+}
+
+func readCPUUsagePct(ctx context.Context) float64 {
+	idle1, total1, ok1 := readProcStatCPU()
+	if !ok1 {
+		return 0
+	}
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0
+	case <-timer.C:
+	}
+	idle2, total2, ok2 := readProcStatCPU()
+	if !ok2 || total2 <= total1 {
+		return 0
+	}
+	deltaTotal := total2 - total1
+	var deltaIdle uint64
+	if idle2 > idle1 {
+		deltaIdle = idle2 - idle1
+	}
+	if deltaIdle > deltaTotal {
+		deltaIdle = deltaTotal
+	}
+	pct := (float64(deltaTotal-deltaIdle) / float64(deltaTotal)) * 100
+	return math.Round(pct*10) / 10
+}
+
+func readProcStatCPU() (idle, total uint64, ok bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "cpu ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			return 0, 0, false
+		}
+		var vals []uint64
+		for _, fld := range fields[1:] {
+			n, pErr := strconv.ParseUint(fld, 10, 64)
+			if pErr != nil {
+				return 0, 0, false
+			}
+			total += n
+			vals = append(vals, n)
+		}
+		// idle + iowait (columns 4 and 5 after "cpu" if present)
+		idle = vals[3]
+		if len(vals) > 4 {
+			idle += vals[4]
+		}
+		return idle, total, true
+	}
+	return 0, 0, false
 }
 
 func readOSPrettyName() string {

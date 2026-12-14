@@ -118,7 +118,8 @@ func GetDaeConfig(store *db.Store) (DaeConfigView, error) {
 	return view, nil
 }
 
-// SaveDaeConfig persists dae settings, compiles geoip.dat, validates config.dae (0600), and reloads dae.
+// SaveDaeConfig validates nodes, compiles geoip.dat, validates config.dae (0600) & restarts dae
+// BEFORE persisting dae_config to SQLite so failed validation never pollutes the database.
 func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner, req DaeConfigView) (DaeConfigView, error) {
 	if runner == nil {
 		runner = sys.ExecRunner{}
@@ -139,6 +140,72 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 		req.CheckTolerance = "50ms"
 	}
 
+	sd := sys.NewSystemdManager(runner)
+	if !req.Enabled {
+		if err := CompileGeoIPDat(store, paths.DaeGeoIPPath); err != nil {
+			return DaeConfigView{}, fmt.Errorf("compile geoip.dat: %w", err)
+		}
+		rendered, err := renderDaeConfigFromView(store, req)
+		if err != nil {
+			return DaeConfigView{}, err
+		}
+		if err := persistDaeConfig(store, req); err != nil {
+			return DaeConfigView{}, err
+		}
+		_ = os.MkdirAll(filepath.Dir(paths.DaeConfigPath), 0750)
+		_ = os.WriteFile(paths.DaeConfigPath, []byte(rendered), 0600)
+		_ = os.Chmod(paths.DaeConfigPath, 0600)
+		_ = sd.Stop(ctx, "dae")
+		_ = sd.Disable(ctx, "dae")
+		return GetDaeConfig(store)
+	}
+
+	// Ensure at least one enabled node or subscription exists before compiling/validating/saving dae
+	nodes, err := listDaeNodes(store, true)
+	if err != nil {
+		return DaeConfigView{}, err
+	}
+	hasEnabledNode := false
+	for _, n := range nodes {
+		if n.Enabled && n.URI != "" {
+			hasEnabledNode = true
+			break
+		}
+	}
+	if !hasEnabledNode {
+		return DaeConfigView{}, errors.New("启用 dae 前请至少添加并启用一个外部节点或订阅链接")
+	}
+
+	if err := CompileGeoIPDat(store, paths.DaeGeoIPPath); err != nil {
+		return DaeConfigView{}, fmt.Errorf("compile geoip.dat: %w", err)
+	}
+
+	rendered, err := renderDaeConfigFromView(store, req)
+	if err != nil {
+		return DaeConfigView{}, err
+	}
+
+	if err := sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
+		TargetPath: paths.DaeConfigPath,
+		Content:    []byte(rendered),
+		Mode:       0600,
+		ValidateCmd: func(tmp string) (string, []string) {
+			return "/usr/local/bin/dae", []string{"validate", "-c", tmp}
+		},
+		ReloadService: "dae",
+		ReloadAction:  "restart",
+	}); err != nil {
+		return DaeConfigView{}, err
+	}
+
+	if err := persistDaeConfig(store, req); err != nil {
+		return DaeConfigView{}, err
+	}
+	_ = sd.Enable(ctx, "dae")
+	return GetDaeConfig(store)
+}
+
+func persistDaeConfig(store *db.Store, req DaeConfigView) error {
 	_, err := store.DB().Exec(`
 		INSERT INTO dae_config (
 			id, enabled, wan_interface, tproxy_port_protect, auto_config_kernel_param,
@@ -164,58 +231,9 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 		req.GroupPolicy, req.CheckInterval, req.CheckTolerance, req.ExtraDirectRules,
 		req.ExtraProxyRules, boolToInt(req.ProbeAlertEnabled))
 	if err != nil {
-		return DaeConfigView{}, fmt.Errorf("save dae_config: %w", err)
+		return fmt.Errorf("save dae_config: %w", err)
 	}
-
-	if err := CompileGeoIPDat(store, paths.DaeGeoIPPath); err != nil {
-		return DaeConfigView{}, fmt.Errorf("compile geoip.dat: %w", err)
-	}
-
-	rendered, err := RenderDaeConfig(store)
-	if err != nil {
-		return DaeConfigView{}, err
-	}
-
-	sd := sys.NewSystemdManager(runner)
-	if !req.Enabled {
-		_ = os.MkdirAll(filepath.Dir(paths.DaeConfigPath), 0750)
-		_ = os.WriteFile(paths.DaeConfigPath, []byte(rendered), 0600)
-		_ = os.Chmod(paths.DaeConfigPath, 0600)
-		_ = sd.Stop(ctx, "dae")
-		_ = sd.Disable(ctx, "dae")
-		return GetDaeConfig(store)
-	}
-
-	// Ensure at least one enabled node or subscription exists before enabling dae
-	nodes, err := listDaeNodes(store, true)
-	if err != nil {
-		return DaeConfigView{}, err
-	}
-	hasEnabledNode := false
-	for _, n := range nodes {
-		if n.Enabled && n.URI != "" {
-			hasEnabledNode = true
-			break
-		}
-	}
-	if !hasEnabledNode {
-		return DaeConfigView{}, errors.New("启用 dae 前请至少添加并启用一个外部节点或订阅链接")
-	}
-
-	if err := sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
-		TargetPath: paths.DaeConfigPath,
-		Content:    []byte(rendered),
-		Mode:       0600,
-		ValidateCmd: func(tmp string) (string, []string) {
-			return "/usr/local/bin/dae", []string{"validate", "-c", tmp}
-		},
-		ReloadService: "dae",
-		ReloadAction:  "restart",
-	}); err != nil {
-		return DaeConfigView{}, err
-	}
-	_ = sd.Enable(ctx, "dae")
-	return GetDaeConfig(store)
+	return nil
 }
 
 // AddOrUpdateDaeNode inserts or updates a dae node/subscription with AES-256-GCM URI encryption.
@@ -301,6 +319,10 @@ func RenderDaeConfig(store *db.Store) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return renderDaeConfigFromView(store, cfg)
+}
+
+func renderDaeConfigFromView(store *db.Store, cfg DaeConfigView) (string, error) {
 	nodes, err := listDaeNodes(store, true)
 	if err != nil {
 		return "", err

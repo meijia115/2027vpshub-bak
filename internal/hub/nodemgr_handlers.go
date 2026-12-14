@@ -2,8 +2,12 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -16,18 +20,60 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-func (s *Server) resolveShareHost(r *http.Request) string {
-	if domain, _ := s.store.GetSettingOrDefault(config.SettingPanelDomain, ""); domain != "" {
-		return domain
+func stripHostPort(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	}
+	return s
+}
+
+func isBinaryInstalled(absPath, cmdName string) bool {
+	if absPath != "" {
+		if _, err := os.Stat(absPath); err == nil {
+			return true
+		}
+	}
+	return sys.CommandExists(cmdName)
+}
+
+func (s *Server) resolveNodeShareHosts(r *http.Request, extraDomain string) (preferred string, candidates []string) {
 	info := sys.CollectHostInfo(r.Context())
-	if info.PublicIPv4 != "" {
-		return info.PublicIPv4
+	ipv4 := stripHostPort(info.PublicIPv4)
+	ipv6 := stripHostPort(info.PublicIPv6)
+	extra := stripHostPort(extraDomain)
+	panelDomRaw, _ := s.store.GetSettingOrDefault(config.SettingPanelDomain, "")
+	panelDom := stripHostPort(panelDomRaw)
+
+	if qHost := stripHostPort(r.URL.Query().Get("host")); qHost != "" {
+		preferred = qHost
+	} else {
+		switch {
+		case ipv4 != "":
+			preferred = ipv4
+		case ipv6 != "":
+			preferred = ipv6
+		case extra != "":
+			preferred = extra
+		default:
+			preferred = stripHostPort(r.Host)
+		}
 	}
-	if info.PublicIPv6 != "" {
-		return info.PublicIPv6
+
+	seen := make(map[string]bool)
+	for _, c := range []string{ipv4, ipv6, extra, panelDom} {
+		if c != "" && !seen[c] {
+			seen[c] = true
+			candidates = append(candidates, c)
+		}
 	}
-	return r.Host
+	return preferred, candidates
 }
 
 // --- Xray-core 2026 handlers ---
@@ -39,11 +85,31 @@ func (s *Server) handleXrayGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sites, _ := webmgr.ListSites(s.store)
+	preferred, candidates := s.resolveNodeShareHosts(r, "")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":      cfg,
-		"sites":       sites,
-		"public_host": s.resolveShareHost(r),
+		"config":                     cfg,
+		"sites":                      sites,
+		"xray_installed":             isBinaryInstalled("/usr/local/bin/xray", "xray"),
+		"recommended_external_targets": nodemgr.RecommendedExternalRealityTargets(),
+		"host_candidates":            candidates,
+		"public_host":                preferred,
 	})
+}
+
+func (s *Server) handleXrayPreset(w http.ResponseWriter, r *http.Request) {
+	var req nodemgr.XrayPresetRequest
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "请求体 JSON 格式错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	res, err := nodemgr.GenerateXrayRecommendedPreset(ctx, s.store, s.runner, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleXraySave(w http.ResponseWriter, r *http.Request) {
@@ -132,8 +198,11 @@ func (s *Server) handleXrayLinks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	preferred, candidates := s.resolveNodeShareHosts(r, "")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"links": nodemgr.BuildXrayShareLinks(cfg, s.resolveShareHost(r)),
+		"links":           nodemgr.BuildXrayShareLinks(cfg, preferred),
+		"host":            preferred,
+		"host_candidates": candidates,
 	})
 }
 
@@ -146,11 +215,28 @@ func (s *Server) handleHysteriaGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	certs, _ := webmgr.ListCertificates(s.store)
+	preferred, candidates := s.resolveNodeShareHosts(r, cfg.CertDomain)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":      cfg,
-		"certs":       certs,
-		"public_host": s.resolveShareHost(r),
+		"config":             cfg,
+		"certs":              certs,
+		"hysteria_installed": isBinaryInstalled("/usr/local/bin/hysteria", "hysteria"),
+		"host_candidates":    candidates,
+		"public_host":        preferred,
 	})
+}
+
+func (s *Server) handleHysteriaPreset(w http.ResponseWriter, r *http.Request) {
+	var req nodemgr.HysteriaPresetRequest
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "请求体 JSON 格式错误")
+		return
+	}
+	res, err := nodemgr.GenerateHysteriaRecommendedPreset(s.store, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleHysteriaSave(w http.ResponseWriter, r *http.Request) {
@@ -201,12 +287,22 @@ func (s *Server) handleHysteriaPreview(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleHysteriaLinks(w http.ResponseWriter, r *http.Request) {
-	links, err := nodemgr.BuildHysteriaShareLinks(s.store, s.resolveShareHost(r))
+	cfg, err := nodemgr.GetHysteriaConfig(s.store)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"links": links})
+	preferred, candidates := s.resolveNodeShareHosts(r, cfg.CertDomain)
+	links, err := nodemgr.BuildHysteriaShareLinks(s.store, preferred)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"links":           links,
+		"host":            preferred,
+		"host_candidates": candidates,
+	})
 }
 
 // --- dae transparent proxy & geoip.dat handlers ---
@@ -218,8 +314,9 @@ func (s *Server) handleDaeGet(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":     cfg,
-		"interfaces": sys.ListNetworkInterfaces(),
+		"config":        cfg,
+		"interfaces":    sys.ListNetworkInterfaces(),
+		"dae_installed": isBinaryInstalled("/usr/local/bin/dae", "dae"),
 	})
 }
 

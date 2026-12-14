@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -52,6 +54,25 @@ func (s *Server) handleBackupSaveConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = s.store.AddAuditLog(actor, "backup_config_save", req.Repo, "updated", auth.ExtractClientIP(r), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"config": backup.GetBackupConfig(s.store)})
+}
+
+func (s *Server) handleBackupTestGitHub(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Repo string `json:"repo"`
+		PAT  string `json:"pat"`
+	}
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "请求体 JSON 格式错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	res, err := backup.TestGitHubConnection(ctx, s.store, "", req.Repo, req.PAT)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
 
 func (s *Server) handleBackupRun(w http.ResponseWriter, r *http.Request) {
@@ -168,8 +189,7 @@ func (s *Server) handleBackupRestoreGitHub(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.AddAuditLog(actor, "backup_restore_github", inspect.Manifest.Tag, "restored", auth.ExtractClientIP(r), "ok")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "inspect": inspect, "logs": logs})
+	s.finishBackupRestoreResponse(w, inspect, logs)
 }
 
 func readUploadedBackupArchive(w http.ResponseWriter, r *http.Request) ([]byte, string, bool, error) {
@@ -240,6 +260,35 @@ func (s *Server) handleBackupRestoreUpload(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.AddAuditLog(actor, "backup_restore_upload", inspect.Manifest.Tag, "restored", auth.ExtractClientIP(r), "ok")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "inspect": inspect, "logs": logs})
+	s.finishBackupRestoreResponse(w, inspect, logs)
+}
+
+func (s *Server) finishBackupRestoreResponse(w http.ResponseWriter, inspect *backup.InspectResult, logs []string) {
+	newEntryURL := buildRestoredEntryURL(inspect)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"restarting":    true,
+		"new_entry_url": newEntryURL,
+		"inspect":       inspect,
+		"logs":          logs,
+	})
+	go func() {
+		time.Sleep(1200 * time.Millisecond)
+		_, _ = s.runner.Run(context.Background(), "systemctl", "restart", "vps-hub")
+	}()
+}
+
+func buildRestoredEntryURL(inspect *backup.InspectResult) string {
+	if inspect == nil {
+		return "/"
+	}
+	entry := strings.Trim(strings.TrimSpace(inspect.RestoredEntryPath), "/")
+	if entry == "" {
+		return "/"
+	}
+	domain := strings.TrimSpace(inspect.RestoredPanelDomain)
+	if inspect.RestoredMigrated443 && domain != "" {
+		return fmt.Sprintf("https://%s/%s/", domain, entry)
+	}
+	return fmt.Sprintf("/%s/", entry)
 }

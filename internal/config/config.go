@@ -95,11 +95,12 @@ const (
 	SettingACMEGTSEABHMAC = "acme_gts_eab_hmac_enc"
 	SettingACMEGTSRegDone = "acme_gts_registered"
 
-	SettingTrafficEnabled      = "traffic_enabled"
-	SettingTrafficIface        = "traffic_iface"
-	SettingTrafficLimitGB      = "traffic_limit_gb"
-	SettingTrafficResetDay     = "traffic_reset_day"
-	SettingTrafficAutoShutdown = "traffic_auto_shutdown"
+	SettingTrafficEnabled       = "traffic_enabled"
+	SettingTrafficIface         = "traffic_iface"
+	SettingTrafficLimitGB       = "traffic_limit_gb"
+	SettingTrafficResetDay      = "traffic_reset_day"
+	SettingTrafficAutoShutdown  = "traffic_auto_shutdown"
+	SettingTrafficOverrideMonth = "traffic_override_month"
 
 	SettingBackupEnabled   = "backup_enabled"
 	SettingBackupRepo      = "backup_repo"

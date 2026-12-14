@@ -2,6 +2,7 @@ package nodemgr
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -401,5 +402,290 @@ Authentication: ML-KEM-768
 
 	if _, _, err := parseVLESSencOutput("invalid output without keys"); err == nil {
 		t.Fatal("expected error for malformed vlessenc output")
+	}
+}
+
+type daeValidateFailRunner struct{}
+
+func (daeValidateFailRunner) Run(_ context.Context, bin string, args ...string) (sys.CommandResult, error) {
+	if bin == "/usr/local/bin/dae" && len(args) >= 1 && args[0] == "validate" {
+		return sys.CommandResult{Stderr: "invalid dae config"}, errors.New("dae validate failed")
+	}
+	return sys.CommandResult{}, nil
+}
+
+func TestSaveDaeConfigDoesNotPolluteDBOnValidationFail(t *testing.T) {
+	store, paths := newTestStore(t)
+
+	// Case 1: no enabled nodes -> must fail without persisting enabled=1.
+	if _, err := SaveDaeConfig(context.Background(), paths, store, &fakeRunner{}, DaeConfigView{
+		Enabled: true,
+	}); err == nil {
+		t.Fatal("expected SaveDaeConfig to fail when no enabled nodes exist")
+	}
+	var enabledCount int
+	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM dae_config WHERE enabled = 1`).Scan(&enabledCount)
+	if enabledCount != 0 {
+		t.Fatalf("expected dae_config enabled=0 without nodes, got %d", enabledCount)
+	}
+
+	// Case 2: enabled node exists, but `dae validate -c` fails -> DB must stay enabled=0.
+	if _, err := AddOrUpdateDaeNode(store, DaeNode{
+		Kind:    "node",
+		Name:    "test-node",
+		URI:     "vless://00000000-0000-0000-0000-000000000000@example.com:443",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveDaeConfig(context.Background(), paths, store, daeValidateFailRunner{}, DaeConfigView{
+		Enabled: true,
+	}); err == nil || !strings.Contains(err.Error(), "dae") {
+		t.Fatalf("expected dae validation error, got: %v", err)
+	}
+	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM dae_config WHERE enabled = 1`).Scan(&enabledCount)
+	if enabledCount != 0 {
+		t.Fatalf("expected dae_config to remain unpolluted (enabled=0) after validation fail, got %d", enabledCount)
+	}
+}
+
+func TestSaveXrayRejectsEnabledWithoutUsers(t *testing.T) {
+	store, paths := newTestStore(t)
+	runner := &fakeRunner{}
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SaveXrayConfig(context.Background(), paths, store, runner, XrayConfigView{
+		Enabled:       true,
+		Transport:     "raw",
+		ListenPort:    443,
+		RealityTarget: "127.0.0.1:8443",
+		RealityXver:   1,
+		ServerNames:   []string{"example.com"},
+		PrivateKey:    priv,
+		PublicKey:     pub,
+		Users:         []XrayUser{{UUID: "11111111-1111-4111-8111-111111111111", Email: "disabled", Enabled: false}},
+	}); err == nil || !strings.Contains(err.Error(), "客户端用户") {
+		t.Fatalf("expected rejection when enabled=true with no enabled users, got: %v", err)
+	}
+}
+
+func TestHysteriaPersistsStatelessResetAndTrafficSecret(t *testing.T) {
+	store, paths := newTestStore(t)
+	runner := &fakeRunner{}
+
+	certDir := filepath.Join(paths.CertsDir, "hy2.example.com")
+	if err := os.MkdirAll(certDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(certDir, "fullchain.pem"), []byte("cert"), 0644)
+	_ = os.WriteFile(filepath.Join(certDir, "privkey.pem"), []byte("key"), 0640)
+
+	saved, err := SaveHysteriaConfig(context.Background(), paths, store, runner, HysteriaConfigView{
+		Enabled:               true,
+		ListenPort:            443,
+		CertDomain:            "hy2.example.com",
+		AuthMode:              "password",
+		Password:              "hy2-pass-1",
+		DisableStatelessReset: true,
+		TrafficStatsEnabled:   true,
+		TrafficStatsSecret:    "custom-stats-secret-99",
+		DirectMode:            "auto",
+	})
+	if err != nil {
+		t.Fatalf("SaveHysteriaConfig failed: %v", err)
+	}
+	if !saved.DisableStatelessReset || saved.TrafficStatsSecret != "custom-stats-secret-99" {
+		t.Fatalf("expected persisted stateless reset and traffic secret, got %+v", saved)
+	}
+
+	// Re-saving with empty TrafficStatsSecret must preserve existing encrypted secret.
+	resaved, err := SaveHysteriaConfig(context.Background(), paths, store, runner, HysteriaConfigView{
+		Enabled:               true,
+		ListenPort:            443,
+		CertDomain:            "hy2.example.com",
+		AuthMode:              "password",
+		DisableStatelessReset: true,
+		TrafficStatsEnabled:   true,
+		TrafficStatsSecret:    "",
+		DirectMode:            "auto",
+	})
+	if err != nil {
+		t.Fatalf("re-save failed: %v", err)
+	}
+	if resaved.TrafficStatsSecret != "custom-stats-secret-99" || !resaved.DisableStatelessReset {
+		t.Fatalf("expected preserved traffic stats secret on reload, got %+v", resaved)
+	}
+}
+
+func TestGenerateXrayRecommendedPresetVisionAndXHTTP(t *testing.T) {
+	store, paths := newTestStore(t)
+	runner := &fakeRunner{}
+
+	// (1) Without local certified site: selects external target + xver=0 for both vision & xhttp.
+	resVision, err := GenerateXrayRecommendedPreset(context.Background(), store, runner, XrayPresetRequest{
+		Profile: "vision",
+	})
+	if err != nil {
+		t.Fatalf("GenerateXrayRecommendedPreset vision failed: %v", err)
+	}
+	if resVision.TargetSource != "external_sni" || resVision.Config.RealityXver != 0 || resVision.Config.RealityTarget != "www.microsoft.com:443" {
+		t.Fatalf("expected external_sni www.microsoft.com:443 xver=0, got source=%s target=%s xver=%d",
+			resVision.TargetSource, resVision.Config.RealityTarget, resVision.Config.RealityXver)
+	}
+	if resVision.Config.Transport != "raw" || resVision.Config.PrivateKey == "" || resVision.Config.PublicKey == "" || !resVision.Config.HasPrivateKey {
+		t.Fatalf("expected vision transport and X25519 keys, got %+v", resVision.Config)
+	}
+	if len(resVision.Config.ShortIDs) != 1 || len(resVision.Config.ShortIDs[0]) != 16 {
+		t.Fatalf("expected 16-char hex shortId, got %+v", resVision.Config.ShortIDs)
+	}
+	if _, err := hex.DecodeString(resVision.Config.ShortIDs[0]); err != nil {
+		t.Fatalf("expected valid hex shortId, got %q: %v", resVision.Config.ShortIDs[0], err)
+	}
+	if len(resVision.Config.Users) != 1 || !resVision.Config.Users[0].Enabled || resVision.Config.Users[0].UUID == "" || resVision.Config.Users[0].Flow != "xtls-rprx-vision" {
+		t.Fatalf("unexpected vision user: %+v", resVision.Config.Users)
+	}
+	if !resVision.Config.Routing.BlockPrivate || !resVision.Config.Routing.BlockAds {
+		t.Fatalf("expected BlockPrivate and BlockAds enabled: %+v", resVision.Config.Routing)
+	}
+
+	resXHTTP, err := GenerateXrayRecommendedPreset(context.Background(), store, runner, XrayPresetRequest{
+		Profile: "xhttp",
+	})
+	if err != nil {
+		t.Fatalf("GenerateXrayRecommendedPreset xhttp failed: %v", err)
+	}
+	if resXHTTP.Config.Transport != "xhttp" || !strings.HasPrefix(resXHTTP.Config.XHTTPConfig.Path, "/") || resXHTTP.Config.XHTTPConfig.XPaddingBytes != "100-1000" {
+		t.Fatalf("unexpected xhttp config: %+v", resXHTTP.Config.XHTTPConfig)
+	}
+	if len(resXHTTP.Config.Users) != 1 || resXHTTP.Config.Users[0].Flow != "" || !resXHTTP.Config.Users[0].Enabled {
+		t.Fatalf("xhttp user must be enabled with empty flow: %+v", resXHTTP.Config.Users)
+	}
+
+	// (3) Read-only guarantee: xray_config and xray_users must remain untouched.
+	var cfgCount, userCount int
+	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM xray_config`).Scan(&cfgCount)
+	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM xray_users`).Scan(&userCount)
+	if cfgCount != 0 || userCount != 0 {
+		t.Fatalf("preset generator must not write DB, got xray_config=%d xray_users=%d", cfgCount, userCount)
+	}
+
+	// (2) With local certified site: auto-selects 127.0.0.1:8443 + xver=1.
+	certDir := filepath.Join(paths.CertsDir, "mask.example.com")
+	if err := os.MkdirAll(certDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(certDir, "fullchain.pem")
+	keyPath := filepath.Join(certDir, "privkey.pem")
+	_ = os.WriteFile(certPath, []byte("cert"), 0644)
+	_ = os.WriteFile(keyPath, []byte("key"), 0640)
+	if _, err := store.DB().Exec(`INSERT INTO certificates (domain, cert_path, key_path) VALUES ('mask.example.com', ?, ?)`, certPath, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO sites (domain, site_type, root_path, cert_domain, is_panel, enabled) VALUES ('mask.example.com', 'static', '/var/www/mask', 'mask.example.com', 0, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	resLocal, err := GenerateXrayRecommendedPreset(context.Background(), store, runner, XrayPresetRequest{
+		Profile:    "vision",
+		TargetMode: "auto",
+	})
+	if err != nil {
+		t.Fatalf("GenerateXrayRecommendedPreset local failed: %v", err)
+	}
+	if resLocal.TargetSource != "local_site" || resLocal.Config.RealityTarget != "127.0.0.1:8443" || resLocal.Config.RealityXver != 1 || resLocal.Config.RealityTargetSiteID == nil {
+		t.Fatalf("expected local_site 127.0.0.1:8443 xver=1, got %+v", resLocal)
+	}
+	if len(resLocal.Config.ServerNames) != 1 || resLocal.Config.ServerNames[0] != "mask.example.com" {
+		t.Fatalf("expected serverNames=[mask.example.com], got %+v", resLocal.Config.ServerNames)
+	}
+}
+
+func TestGenerateHysteriaRecommendedPreset(t *testing.T) {
+	store, paths := newTestStore(t)
+
+	// (2) Without valid certificates: produces warning and HasValidCert=false.
+	resNoCert, err := GenerateHysteriaRecommendedPreset(store, HysteriaPresetRequest{})
+	if err != nil {
+		t.Fatalf("GenerateHysteriaRecommendedPreset without cert failed: %v", err)
+	}
+	if resNoCert.HasValidCert || len(resNoCert.Warnings) == 0 {
+		t.Fatalf("expected HasValidCert=false and warnings when no certs exist, got %+v", resNoCert)
+	}
+
+	// (1) With valid certificate: auto-binds cert, valid hop ports, 24-char alnum salamander, 2:5 QUIC, safe YAML.
+	certDir := filepath.Join(paths.CertsDir, "hy2preset.example.com")
+	if err := os.MkdirAll(certDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(certDir, "fullchain.pem")
+	keyPath := filepath.Join(certDir, "privkey.pem")
+	_ = os.WriteFile(certPath, []byte("cert"), 0644)
+	_ = os.WriteFile(keyPath, []byte("key"), 0640)
+	if _, err := store.DB().Exec(`INSERT INTO certificates (domain, cert_path, key_path) VALUES ('hy2preset.example.com', ?, ?)`, certPath, keyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := GenerateHysteriaRecommendedPreset(store, HysteriaPresetRequest{})
+	if err != nil {
+		t.Fatalf("GenerateHysteriaRecommendedPreset failed: %v", err)
+	}
+	if !res.HasValidCert || res.Config.CertDomain != "hy2preset.example.com" {
+		t.Fatalf("expected auto-bound cert hy2preset.example.com, got valid=%v domain=%q", res.HasValidCert, res.Config.CertDomain)
+	}
+	s, e, hopErr := ParseHopPortRange(res.Config.HopPorts)
+	if hopErr != nil || e-s != 9999 {
+		t.Fatalf("expected valid 10000-port hop range, got %q (err=%v)", res.Config.HopPorts, hopErr)
+	}
+	obfsPwd := res.Config.ObfsParams.Password
+	if res.Config.ObfsType != "salamander" || len(obfsPwd) != 24 {
+		t.Fatalf("expected 24-char salamander password, got type=%s len=%d", res.Config.ObfsType, len(obfsPwd))
+	}
+	for i := 0; i < len(obfsPwd); i++ {
+		c := obfsPwd[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			t.Fatalf("salamander password contains non-alphanumeric char %q in %q", c, obfsPwd)
+		}
+	}
+	if err := ValidateQUICWindows(res.Config.QUIC); err != nil {
+		t.Fatalf("expected 2:5 compliant QUIC windows: %v", err)
+	}
+	if res.Config.Masquerade.Type != "proxy" {
+		t.Fatalf("expected proxy masquerade, got %+v", res.Config.Masquerade)
+	}
+	yamlBytes, err := RenderHysteriaYAML(paths, res.Config, res.Config.Password, obfsPwd, nil)
+	if err != nil {
+		t.Fatalf("RenderHysteriaYAML failed: %v", err)
+	}
+	if strings.Contains(string(yamlBytes), "listenHTTP") || strings.Contains(string(yamlBytes), "listenHTTPS") {
+		t.Fatalf("rendered YAML must never contain listenHTTP/listenHTTPS:\n%s", string(yamlBytes))
+	}
+
+	// (3) Read-only guarantee: hysteria_config table must remain untouched.
+	var hy2Count int
+	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM hysteria_config`).Scan(&hy2Count)
+	if hy2Count != 0 {
+		t.Fatalf("preset generator must not write hysteria_config, got count=%d", hy2Count)
+	}
+}
+
+func TestBuildHysteriaShareLinksSkipsEmptyPassword(t *testing.T) {
+	store, _ := newTestStore(t)
+
+	if _, err := store.DB().Exec(`
+		INSERT INTO hysteria_config (id, enabled, listen_port, auth_mode, password_enc)
+		VALUES (1, 1, 443, 'password', '')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	links, err := BuildHysteriaShareLinks(store, "1.2.3.4")
+	if err != nil {
+		t.Fatalf("BuildHysteriaShareLinks failed: %v", err)
+	}
+	if len(links) != 0 {
+		t.Fatalf("expected empty links when password is empty, got %+v", links)
 	}
 }

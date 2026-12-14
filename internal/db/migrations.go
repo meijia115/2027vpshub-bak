@@ -348,12 +348,22 @@ CREATE TABLE IF NOT EXISTS backup_records (
 		name:    "keepalive_browse_and_schedule",
 		fn:      migrateKeepaliveV2,
 	},
+	{
+		version: 3,
+		name:    "hysteria_extra_fields",
+		fn:      migrateHysteriaV3,
+	},
 }
 
-func migrateKeepaliveV2(tx *sql.Tx) error {
-	rows, err := tx.Query(`PRAGMA table_info(keepalive_sites)`)
+type columnDef struct {
+	name string
+	def  string
+}
+
+func ensureTableColumns(tx *sql.Tx, table string, cols []columnDef) error {
+	rows, err := tx.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
-		return fmt.Errorf("inspect keepalive_sites columns: %w", err)
+		return fmt.Errorf("inspect %s columns: %w", table, err)
 	}
 	existing := make(map[string]bool)
 	for rows.Next() {
@@ -366,7 +376,7 @@ func migrateKeepaliveV2(tx *sql.Tx) error {
 		)
 		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
 			_ = rows.Close()
-			return fmt.Errorf("scan table_info(keepalive_sites): %w", scanErr)
+			return fmt.Errorf("scan table_info(%s): %w", table, scanErr)
 		}
 		existing[name] = true
 	}
@@ -376,26 +386,33 @@ func migrateKeepaliveV2(tx *sql.Tx) error {
 	}
 	_ = rows.Close()
 
-	cols := []struct {
-		name string
-		def  string
-	}{
+	for _, c := range cols {
+		if existing[c.name] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, c.name, c.def)
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("add column %s to %s: %w", c.name, table, err)
+		}
+	}
+	return nil
+}
+
+func migrateKeepaliveV2(tx *sql.Tx) error {
+	return ensureTableColumns(tx, "keepalive_sites", []columnDef{
 		{"browse_min_seconds", "INTEGER NOT NULL DEFAULT 15"},
 		{"browse_max_seconds", "INTEGER NOT NULL DEFAULT 45"},
 		{"schedule_mode", "TEXT NOT NULL DEFAULT 'interval'"},
 		{"interval_jitter_hours", "INTEGER NOT NULL DEFAULT 6"},
 		{"cron_expr", "TEXT NOT NULL DEFAULT ''"},
-	}
-	for _, c := range cols {
-		if existing[c.name] {
-			continue
-		}
-		stmt := fmt.Sprintf("ALTER TABLE keepalive_sites ADD COLUMN %s %s", c.name, c.def)
-		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("add column %s to keepalive_sites: %w", c.name, err)
-		}
-	}
-	return nil
+	})
+}
+
+func migrateHysteriaV3(tx *sql.Tx) error {
+	return ensureTableColumns(tx, "hysteria_config", []columnDef{
+		{"disable_stateless_reset", "INTEGER NOT NULL DEFAULT 0"},
+		{"traffic_stats_secret_enc", "TEXT NOT NULL DEFAULT ''"},
+	})
 }
 
 func (s *Store) migrate() error {

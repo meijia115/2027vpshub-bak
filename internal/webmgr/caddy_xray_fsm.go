@@ -176,13 +176,21 @@ func SyncCaddyfile(ctx context.Context, paths config.Paths, store *db.Store, run
 	if err != nil {
 		return state, err
 	}
+	if err := SyncCaddyfileWithState(ctx, paths, store, runner, state); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+// SyncCaddyfileWithState renders and atomically applies Caddyfile for an explicit FSM state without altering xray_config.
+func SyncCaddyfileWithState(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner, state FSMState) error {
 	sites, err := loadRawSites(store)
 	if err != nil {
-		return state, err
+		return err
 	}
 	certs, err := loadAvailableCertPairs(store)
 	if err != nil {
-		return state, err
+		return err
 	}
 
 	// Remove any legacy sites-enabled drop-in for DB-managed domains to prevent duplicate site definitions.
@@ -192,7 +200,7 @@ func SyncCaddyfile(ctx context.Context, paths config.Paths, store *db.Store, run
 
 	caddyBin := resolveCaddyBinary()
 	rendered := RenderCaddyfile(paths, state, sites, certs)
-	err = sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
+	return sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
 		TargetPath: paths.CaddyfilePath,
 		Content:    []byte(rendered),
 		Mode:       0644,
@@ -202,7 +210,6 @@ func SyncCaddyfile(ctx context.Context, paths config.Paths, store *db.Store, run
 		ReloadService: "caddy",
 		ReloadAction:  "reload",
 	})
-	return state, err
 }
 
 func resolveCaddyBinary() string {

@@ -245,7 +245,7 @@ func RunBackup(ctx context.Context, paths config.Paths, store *db.Store, runner 
 
 	logMsg("正在更新脱敏 BACKUPS.md 台账...")
 	if mdErr := updateSanitizedBackupsMD(ctx, client, apiBase, cfg.Repo, pat, remainingEntries); mdErr != nil {
-		return failAndNotify("backups_md", mdErr)
+		logMsg("更新 BACKUPS.md 告警（非致命，备份文件已上传成功）: " + SanitizeSecrets(mdErr.Error(), pat))
 	}
 
 	durMs := time.Since(start).Milliseconds()
@@ -264,6 +264,81 @@ func RunBackup(ctx context.Context, paths config.Paths, store *db.Store, runner 
 	logMsg("加密备份、台账更新与邮件报告全部完成！")
 
 	return getBackupRecordByID(store, recID)
+}
+
+// GitHubTestResult summarizes GitHub backup repository connectivity and permission checks.
+type GitHubTestResult struct {
+	FullName      string `json:"full_name"`
+	Private       bool   `json:"private"`
+	CanPush       bool   `json:"can_push"`
+	DefaultBranch string `json:"default_branch"`
+}
+
+// TestGitHubConnection verifies GitHub repository reachability and PAT permissions.
+func TestGitHubConnection(ctx context.Context, store *db.Store, apiBase, repoOverride, patOverride string) (*GitHubTestResult, error) {
+	if apiBase == "" {
+		apiBase = DefaultGitHubAPIBase
+	}
+	apiBase = strings.TrimRight(apiBase, "/")
+
+	cfg := GetBackupConfig(store)
+	repo := strings.TrimSpace(repoOverride)
+	if repo == "" {
+		repo = strings.TrimSpace(cfg.Repo)
+	}
+	if repo == "" || !strings.Contains(repo, "/") {
+		return nil, errors.New("请先填写合法的私有仓库名称（格式 owner/repo）")
+	}
+
+	pat := strings.TrimSpace(patOverride)
+	if pat == "" {
+		pat, _ = store.GetSettingOrDefault(config.SettingBackupPAT, "")
+		pat = strings.TrimSpace(pat)
+	}
+	if pat == "" {
+		return nil, errors.New("请先填写或保存 GitHub Personal Access Token (PAT)")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s", apiBase, repo), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+pat)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "VPS-Hub/1.0")
+
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接 GitHub API 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return nil, formatGitHubAPIError("测试 GitHub 仓库连通性", resp.StatusCode, raw)
+	}
+
+	var repoInfo struct {
+		FullName      string `json:"full_name"`
+		Private       bool   `json:"private"`
+		DefaultBranch string `json:"default_branch"`
+		Permissions   struct {
+			Admin    bool `json:"admin"`
+			Maintain bool `json:"maintain"`
+			Push     bool `json:"push"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(raw, &repoInfo); err != nil {
+		return nil, fmt.Errorf("解析 GitHub 仓库响应失败: %w", err)
+	}
+
+	return &GitHubTestResult{
+		FullName:      repoInfo.FullName,
+		Private:       repoInfo.Private,
+		CanPush:       repoInfo.Permissions.Push || repoInfo.Permissions.Admin || repoInfo.Permissions.Maintain,
+		DefaultBranch: repoInfo.DefaultBranch,
+	}, nil
 }
 
 // ListGitHubBackups lists backup-* releases from the configured private GitHub repository.
@@ -468,8 +543,15 @@ func initEmptyBackupRepo(ctx context.Context, client *http.Client, apiBase, repo
 
 func formatGitHubAPIError(action string, status int, rawBody []byte) error {
 	bodyStr := strings.TrimSpace(string(rawBody))
-	if status == http.StatusForbidden && strings.Contains(bodyStr, "Resource not accessible by personal access token") {
-		return fmt.Errorf("%s失败 (HTTP 403): Fine-grained PAT 权限不足。请前往 GitHub PAT 设置确认：①「Repository access」已选中目标备份仓库；②「Repository permissions -> Contents」已设为「Read and write」。原始信息: %s", action, bodyStr)
+	switch status {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%s失败 (HTTP 401): GitHub PAT 无效、格式错误或已过期。原始信息: %s", action, bodyStr)
+	case http.StatusForbidden:
+		if strings.Contains(bodyStr, "Resource not accessible by personal access token") {
+			return fmt.Errorf("%s失败 (HTTP 403): Fine-grained PAT 权限不足。请前往 GitHub PAT 设置确认：①「Repository access」已选中目标备份仓库；②「Repository permissions -> Contents」已设为「Read and write」。原始信息: %s", action, bodyStr)
+		}
+	case http.StatusNotFound:
+		return fmt.Errorf("%s失败 (HTTP 404): 未找到目标仓库或 PAT 未获授权访问该私有仓库（请核对 owner/repo 拼写及 PAT Repository access）。原始信息: %s", action, bodyStr)
 	}
 	return fmt.Errorf("%s失败 (HTTP %d): %s", action, status, bodyStr)
 }

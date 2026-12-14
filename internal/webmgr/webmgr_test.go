@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"mime/multipart"
 	"os"
 	"path/filepath"
 	"strings"
@@ -257,5 +258,69 @@ func TestFormatACMEErrorDetailMergesStdoutAndStderr(t *testing.T) {
 	}, errors.New("exit 1"))
 	if !strings.Contains(detail, "Domain verify error: DNS NXDOMAIN") || !strings.Contains(detail, "acme.sh exited 1") {
 		t.Fatalf("expected merged stdout & stderr, got: %q", detail)
+	}
+}
+
+func TestDeleteCertificateBlockedByNormalSite(t *testing.T) {
+	store, paths := newTestStore(t)
+	runner := &mockEnvRunner{}
+
+	resCert, err := store.DB().Exec(`
+		INSERT INTO certificates (domain, cert_path, key_path)
+		VALUES ('sitecert.example.com', '/tmp/fullchain.pem', '/tmp/privkey.pem')
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certID, _ := resCert.LastInsertId()
+
+	if _, err := store.DB().Exec(`
+		INSERT INTO sites (domain, site_type, root_path, cert_domain, is_panel, enabled)
+		VALUES ('app.example.com', 'static', '/var/www/app', 'sitecert.example.com', 0, 1)
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := DeleteCertificate(context.Background(), paths, store, runner, certID); err == nil || !strings.Contains(err.Error(), "网站引用") {
+		t.Fatalf("expected DeleteCertificate blocked by normal site reference, got: %v", err)
+	}
+	var count int
+	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM certificates WHERE id = ?`, certID).Scan(&count)
+	if count != 1 {
+		t.Fatalf("expected certificate row preserved, got count=%d", count)
+	}
+}
+
+func TestSiteUploadCleanPreservesOldFilesOnCorruptArchive(t *testing.T) {
+	store, _ := newTestStore(t)
+	root := filepath.Join(t.TempDir(), "site-root")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	keepPath := filepath.Join(root, "keep.txt")
+	if err := os.WriteFile(keepPath, []byte("important-old-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := store.DB().Exec(`
+		INSERT INTO sites (domain, site_type, root_path, enabled)
+		VALUES ('static.example.com', 'static', ?, 1)
+	`, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteID, _ := res.LastInsertId()
+
+	corruptFH := buildMultipartFileHeader(t, "file", "corrupt.zip", []byte("not-a-valid-zip"))
+	if _, err := HandleSiteUpload(store, siteID, []*multipart.FileHeader{corruptFH}, SiteUploadOptions{
+		StripTopDir:        true,
+		CleanBeforeExtract: true,
+	}); err == nil {
+		t.Fatal("expected corrupt zip upload to fail")
+	}
+
+	got, rErr := os.ReadFile(keepPath)
+	if rErr != nil || string(got) != "important-old-data" {
+		t.Fatalf("expected old site file preserved after corrupt archive, got=%q err=%v", string(got), rErr)
 	}
 }

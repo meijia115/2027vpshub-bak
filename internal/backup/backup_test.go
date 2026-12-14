@@ -585,3 +585,126 @@ func TestGitHubEmptyRepoAutoInitAndRetry(t *testing.T) {
 		t.Fatalf("unexpected BACKUPS.md init content: %q", putContent)
 	}
 }
+
+func TestExecuteRestoreValidatesKeyAndReturnsPanelMetadata(t *testing.T) {
+	store, paths := setupTestEnv(t)
+	if err := store.SetSetting(config.SettingPanelDomain, "panel.example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(config.SettingPanelEntryPath, "restored-entry-99", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(config.SettingPanelPort, "34567", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(config.SettingPanelMigrated443, "true", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(config.SettingSMTPPass, "smtp-secret-token", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO xray_config (id, enabled) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	pass := "RestoreMetaPassphrase#2026"
+	res, err := BuildEncryptedBackup(context.Background(), paths, store, mockRunner{}, "backup-meta-1", "v1.0.0", pass, nil)
+	if err != nil {
+		t.Fatalf("BuildEncryptedBackup failed: %v", err)
+	}
+
+	// Restore onto a clean target directory (simulating fresh/replaced host state).
+	targetRoot := t.TempDir()
+	restorePaths := config.Paths{
+		BaseDir:            filepath.Join(targetRoot, "etc/vps-hub"),
+		MasterKeyPath:      filepath.Join(targetRoot, "etc/vps-hub/master.key"),
+		DBPath:             filepath.Join(targetRoot, "etc/vps-hub/vps-hub.db"),
+		PanelCertPath:      filepath.Join(targetRoot, "etc/vps-hub/panel.crt"),
+		PanelKeyPath:       filepath.Join(targetRoot, "etc/vps-hub/panel.key"),
+		CertsDir:           filepath.Join(targetRoot, "etc/vps-hub/certs"),
+		CaddyfilePath:      filepath.Join(targetRoot, "etc/caddy/Caddyfile"),
+		XrayConfigPath:     filepath.Join(targetRoot, "usr/local/etc/xray/config.json"),
+		HysteriaConfigPath: filepath.Join(targetRoot, "etc/hysteria/config.yaml"),
+		DaeConfigPath:      filepath.Join(targetRoot, "usr/local/etc/dae/config.dae"),
+		DaeGeoIPPath:       filepath.Join(targetRoot, "usr/local/share/dae/geoip.dat"),
+		TeldriveConfigPath: filepath.Join(targetRoot, "opt/teldrive/config.toml"),
+		RcloneConfigPath:   filepath.Join(targetRoot, "etc/vps-hub/rclone.conf"),
+		Aria2ConfigPath:    filepath.Join(targetRoot, "etc/vps-hub/aria2.conf"),
+		OpenListDataDir:    filepath.Join(targetRoot, "opt/openlist/data"),
+		KeepaliveShotsDir:  filepath.Join(targetRoot, "var/lib/vps-hub/keepalive-shots"),
+	}
+
+	ins, err := ExecuteRestore(context.Background(), restorePaths, mockRunner{}, res.EncryptedBytes, pass, RestoreOptions{RestorePG: false}, nil)
+	if err != nil {
+		t.Fatalf("ExecuteRestore failed: %v", err)
+	}
+	if ins.RestoredPanelDomain != "panel.example.com" {
+		t.Fatalf("expected RestoredPanelDomain=panel.example.com, got %q", ins.RestoredPanelDomain)
+	}
+	if ins.RestoredEntryPath != "restored-entry-99" {
+		t.Fatalf("expected RestoredEntryPath=restored-entry-99, got %q", ins.RestoredEntryPath)
+	}
+	if ins.RestoredPanelPort != "34567" {
+		t.Fatalf("expected RestoredPanelPort=34567, got %q", ins.RestoredPanelPort)
+	}
+	if !ins.RestoredMigrated443 {
+		t.Fatalf("expected RestoredMigrated443=true")
+	}
+
+	// Verify restored master.key can open restored DB and decrypt secrets.
+	restoredKey, err := crypto.LoadOrCreateMasterKey(restorePaths.MasterKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredStore, err := db.Open(restorePaths.DBPath, restoredKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredStore.Close()
+	gotSecret, err := restoredStore.GetSettingOrDefault(config.SettingSMTPPass, "")
+	if err != nil || gotSecret != "smtp-secret-token" {
+		t.Fatalf("expected decrypted smtp_pass_enc=smtp-secret-token, got %q err=%v", gotSecret, err)
+	}
+}
+
+func TestGitHubConnectionSuccessAndErrors(t *testing.T) {
+	store, _ := setupTestEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pat-valid-123" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+		if r.URL.Path == "/repos/meijia115/private-backups" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"full_name":      "meijia115/private-backups",
+				"private":        true,
+				"default_branch": "main",
+				"permissions": map[string]bool{
+					"push": true,
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+	}))
+	defer srv.Close()
+
+	res, err := TestGitHubConnection(context.Background(), store, srv.URL, "meijia115/private-backups", "pat-valid-123")
+	if err != nil {
+		t.Fatalf("TestGitHubConnection failed: %v", err)
+	}
+	if res.FullName != "meijia115/private-backups" || !res.Private || !res.CanPush || res.DefaultBranch != "main" {
+		t.Fatalf("unexpected GitHubTestResult: %+v", res)
+	}
+
+	if _, err := TestGitHubConnection(context.Background(), store, srv.URL, "meijia115/private-backups", "bad-pat"); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected HTTP 401 error, got: %v", err)
+	}
+
+	if _, err := TestGitHubConnection(context.Background(), store, srv.URL, "meijia115/missing-repo", "pat-valid-123"); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("expected HTTP 404 error, got: %v", err)
+	}
+}

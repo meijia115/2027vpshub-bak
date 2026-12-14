@@ -39,6 +39,7 @@ type TrafficStatus struct {
 	Warn90SentAt       *time.Time             `json:"warn90_sent_at"`
 	TrippedAt          *time.Time             `json:"tripped_at"`
 	TrippedServices    []string               `json:"tripped_services"`
+	OverrideActive     bool                   `json:"override_active"`
 	Config             TrafficConfig          `json:"config"`
 	Interfaces         []sys.NetworkInterface `json:"interfaces,omitempty"`
 }
@@ -46,6 +47,18 @@ type TrafficStatus struct {
 // KeepalivePauser pauses/resumes the keepalive scheduler cleanly during circuit-breaker events.
 type KeepalivePauser interface {
 	SetPaused(paused bool)
+}
+
+// XrayCircuitController decouples traffic circuit breaking from nodemgr/webmgr.
+type XrayCircuitController interface {
+	SuspendProxyKeepPassthrough(ctx context.Context) error
+	RestoreFromSuspend(ctx context.Context) error
+}
+
+// RecoverOptions controls manual circuit-breaker recovery behavior.
+type RecoverOptions struct {
+	NewLimitGB         int64 `json:"new_limit_gb"`
+	BypassCurrentMonth bool  `json:"bypass_current_month"`
 }
 
 // GetTrafficConfig loads monthly traffic breaker settings from SQLite settings.
@@ -100,6 +113,19 @@ func SaveTrafficConfig(store *db.Store, cfg TrafficConfig) error {
 	for _, p := range pairs {
 		if err := store.SetSetting(p.k, p.v, false); err != nil {
 			return err
+		}
+	}
+
+	monthKey := ComputeMonthKey(time.Now().UTC(), cfg.ResetDay)
+	var accBytes int64
+	_ = store.DB().QueryRow(`SELECT accumulated_tx_bytes FROM traffic_monthly WHERE month_key = ?`, monthKey).Scan(&accBytes)
+	limitBytes := cfg.LimitGB * 1024 * 1024 * 1024
+	if limitBytes > 0 {
+		pct := (float64(accBytes) / float64(limitBytes)) * 100
+		if pct < 100 {
+			if err := store.SetSetting(config.SettingTrafficOverrideMonth, "", false); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -173,12 +199,20 @@ func GetTrafficStatus(store *db.Store, now time.Time) (TrafficStatus, error) {
 	if st.LimitBytes > 0 {
 		st.Percent = (float64(st.AccumulatedTxBytes) / float64(st.LimitBytes)) * 100
 	}
+	overrideMonth, _ := store.GetSettingOrDefault(config.SettingTrafficOverrideMonth, "")
+	st.OverrideActive = overrideMonth != "" && overrideMonth == monthKey
 	return st, nil
 }
 
 // SampleAndEvaluate records rawTxBytes for curBootID, evaluates 80%/90%/100% thresholds,
 // and triggers non-destructive circuit breaking when enabled.
 func SampleAndEvaluate(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser, curBootID string, curRawTx int64, now time.Time) (TrafficStatus, error) {
+	return SampleAndEvaluateWithController(ctx, store, runner, pauser, nil, curBootID, curRawTx, now)
+}
+
+// SampleAndEvaluateWithController records rawTxBytes for curBootID, protects against interface switches
+// and current-month overrides, and delegates 443 passthrough preservation to xrayCtrl when provided.
+func SampleAndEvaluateWithController(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser, xrayCtrl XrayCircuitController, curBootID string, curRawTx int64, now time.Time) (TrafficStatus, error) {
 	if runner == nil {
 		runner = sys.ExecRunner{}
 	}
@@ -208,7 +242,13 @@ func SampleAndEvaluate(ctx context.Context, store *db.Store, runner sys.Runner, 
 	} else if err != nil {
 		return TrafficStatus{}, err
 	} else {
-		delta := CalculateTxDelta(prevBootID, curBootID, prevRaw, curRawTx)
+		var delta int64
+		if prevIface != "" && prevIface != cfg.Iface {
+			// Interface switched: reset baseline without mixing counters from another NIC.
+			delta = 0
+		} else {
+			delta = CalculateTxDelta(prevBootID, curBootID, prevRaw, curRawTx)
+		}
 		newAcc = prevAcc + delta
 		_, updErr := store.DB().Exec(`
 			UPDATE traffic_monthly
@@ -219,6 +259,9 @@ func SampleAndEvaluate(ctx context.Context, store *db.Store, runner sys.Runner, 
 			return TrafficStatus{}, updErr
 		}
 	}
+
+	overrideMonth, _ := store.GetSettingOrDefault(config.SettingTrafficOverrideMonth, "")
+	overrideActive := overrideMonth != "" && overrideMonth == monthKey
 
 	limitBytes := cfg.LimitGB * 1024 * 1024 * 1024
 	if cfg.Enabled && limitBytes > 0 {
@@ -231,8 +274,8 @@ func SampleAndEvaluate(ctx context.Context, store *db.Store, runner sys.Runner, 
 			sendTrafficAlert(ctx, store, 90, newAcc, cfg.LimitGB, "达到 90% 高危预警线")
 			_, _ = store.DB().Exec(`UPDATE traffic_monthly SET warn90_sent_at = ? WHERE month_key = ?`, now.UTC(), monthKey)
 		}
-		if pct >= 100 && !tripped.Valid {
-			trippedSvcs := executeNonDestructiveTrip(ctx, store, runner, pauser)
+		if pct >= 100 && !tripped.Valid && !overrideActive {
+			trippedSvcs := executeNonDestructiveTrip(ctx, store, runner, pauser, xrayCtrl)
 			svcsRaw, _ := json.Marshal(trippedSvcs)
 			_, _ = store.DB().Exec(`
 				UPDATE traffic_monthly
@@ -255,23 +298,54 @@ func SampleAndEvaluate(ctx context.Context, store *db.Store, runner sys.Runner, 
 
 // RecoverFromTrip clears tripped state and restarts services previously paused by the circuit breaker.
 func RecoverFromTrip(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser) error {
+	return RecoverFromTripWithOptions(ctx, store, runner, pauser, nil, RecoverOptions{BypassCurrentMonth: true})
+}
+
+// RecoverFromTripWithOptions restores suspended services with optional limit update and current-month bypass.
+func RecoverFromTripWithOptions(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser, xrayCtrl XrayCircuitController, opts RecoverOptions) error {
 	if runner == nil {
 		runner = sys.ExecRunner{}
+	}
+	if opts.NewLimitGB > 0 {
+		if err := store.SetSetting(config.SettingTrafficLimitGB, strconv.FormatInt(opts.NewLimitGB, 10), false); err != nil {
+			return err
+		}
 	}
 	cfg := GetTrafficConfig(store)
 	monthKey := ComputeMonthKey(time.Now().UTC(), cfg.ResetDay)
 
+	var accBytes int64
 	var svcJSON string
-	err := store.DB().QueryRow(`SELECT tripped_services_json FROM traffic_monthly WHERE month_key = ?`, monthKey).Scan(&svcJSON)
+	err := store.DB().QueryRow(`SELECT accumulated_tx_bytes, tripped_services_json FROM traffic_monthly WHERE month_key = ?`, monthKey).Scan(&accBytes, &svcJSON)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+
+	limitBytes := cfg.LimitGB * 1024 * 1024 * 1024
+	var pct float64
+	if limitBytes > 0 {
+		pct = (float64(accBytes) / float64(limitBytes)) * 100
+	}
+	if pct < 100 && !opts.BypassCurrentMonth {
+		if err := store.SetSetting(config.SettingTrafficOverrideMonth, "", false); err != nil {
+			return err
+		}
+	} else {
+		if err := store.SetSetting(config.SettingTrafficOverrideMonth, monthKey, false); err != nil {
+			return err
+		}
+	}
+
 	var svcs []string
 	_ = json.Unmarshal([]byte(svcJSON), &svcs)
 
 	sd := sys.NewSystemdManager(runner)
 	for _, s := range svcs {
 		switch s {
+		case "xray_passthrough":
+			if xrayCtrl != nil {
+				_ = xrayCtrl.RestoreFromSuspend(ctx)
+			}
 		case "xray", "hysteria-server", "dae":
 			_ = sd.Start(ctx, s)
 		case "keepalive":
@@ -290,6 +364,11 @@ func RecoverFromTrip(ctx context.Context, store *db.Store, runner sys.Runner, pa
 
 // StartTrafficMonitor polls sysfs tx_bytes every minute until ctx is cancelled.
 func StartTrafficMonitor(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser) {
+	StartTrafficMonitorWithController(ctx, store, runner, pauser, nil)
+}
+
+// StartTrafficMonitorWithController polls sysfs tx_bytes every minute using xrayCtrl for 443-safe trips.
+func StartTrafficMonitorWithController(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser, xrayCtrl XrayCircuitController) {
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
@@ -308,17 +387,34 @@ func StartTrafficMonitor(ctx context.Context, store *db.Store, runner sys.Runner
 				}
 				bootID := sys.GetBootID()
 				pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				_, _ = SampleAndEvaluate(pCtx, store, runner, pauser, bootID, txBytes, time.Now().UTC())
+				_, _ = SampleAndEvaluateWithController(pCtx, store, runner, pauser, xrayCtrl, bootID, txBytes, time.Now().UTC())
 				cancel()
 			}
 		}
 	}()
 }
 
-func executeNonDestructiveTrip(ctx context.Context, _ *db.Store, runner sys.Runner, pauser KeepalivePauser) []string {
+func executeNonDestructiveTrip(ctx context.Context, store *db.Store, runner sys.Runner, pauser KeepalivePauser, xrayCtrl XrayCircuitController) []string {
 	sd := sys.NewSystemdManager(runner)
 	var stopped []string
-	for _, unit := range []string{"xray", "hysteria-server", "dae"} {
+
+	if xrayCtrl != nil {
+		if err := xrayCtrl.SuspendProxyKeepPassthrough(ctx); err == nil {
+			stopped = append(stopped, "xray_passthrough")
+		}
+	} else {
+		migratedStr, _ := store.GetSettingOrDefault(config.SettingPanelMigrated443, "false")
+		migrated443 := migratedStr == "true" || migratedStr == "1"
+		if !migrated443 {
+			if st := sd.Status(ctx, "xray"); st.ActiveState == "active" {
+				if err := sd.Stop(ctx, "xray"); err == nil {
+					stopped = append(stopped, "xray")
+				}
+			}
+		}
+	}
+
+	for _, unit := range []string{"hysteria-server", "dae"} {
 		if st := sd.Status(ctx, unit); st.ActiveState == "active" {
 			if err := sd.Stop(ctx, unit); err == nil {
 				stopped = append(stopped, unit)

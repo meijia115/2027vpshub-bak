@@ -32,6 +32,14 @@ type Rule struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+func isPanelMigrated443(store *db.Store) bool {
+	if store == nil {
+		return false
+	}
+	v, _ := store.GetSettingOrDefault(config.SettingPanelMigrated443, "false")
+	return v == "true" || v == "1"
+}
+
 // SeedSystemRules ensures protected SSH, Panel, HTTP/80, and HTTPS/443 rules exist in firewall_rules.
 func SeedSystemRules(store *db.Store) error {
 	var count int
@@ -44,6 +52,7 @@ func SeedSystemRules(store *db.Store) error {
 
 	sshPort := strconv.Itoa(sys.DetectSSHPort())
 	panelPort, _ := store.GetSettingOrDefault(config.SettingPanelPort, "")
+	migrated443 := isPanelMigrated443(store)
 
 	type seedItem struct {
 		proto, port, comment string
@@ -55,7 +64,7 @@ func SeedSystemRules(store *db.Store) error {
 		{proto: "tcp", port: "443", comment: "HTTPS / Xray Reality", order: 30},
 		{proto: "udp", port: "443", comment: "Hysteria 2 QUIC", order: 40},
 	}
-	if panelPort != "" && panelPort != "443" && panelPort != sshPort {
+	if !migrated443 && panelPort != "" && panelPort != "443" && panelPort != sshPort {
 		seeds = append(seeds, seedItem{proto: "tcp", port: panelPort, comment: "VPS Hub Panel (System Protected)", order: 15})
 	}
 
@@ -245,6 +254,7 @@ func ApplyChains(ctx context.Context, store *db.Store, runner sys.Runner) error 
 
 	sshPort := strconv.Itoa(sys.DetectSSHPort())
 	panelPort, _ := store.GetSettingOrDefault(config.SettingPanelPort, "")
+	migrated443 := isPanelMigrated443(store)
 
 	for _, isV6 := range []bool{false, true} {
 		bin := "iptables"
@@ -273,7 +283,7 @@ func ApplyChains(ctx context.Context, store *db.Store, runner sys.Runner) error 
 			{"-A", "VPSHUB_IN", "-p", icmpProto, "-j", "ACCEPT"},
 			{"-A", "VPSHUB_IN", "-p", "tcp", "--dport", sshPort, "-j", "ACCEPT"},
 		}
-		if panelPort != "" {
+		if !migrated443 && panelPort != "" {
 			baseArgs = append(baseArgs, []string{"-A", "VPSHUB_IN", "-p", "tcp", "--dport", panelPort, "-j", "ACCEPT"})
 		}
 		for _, args := range baseArgs {

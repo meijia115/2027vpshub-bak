@@ -172,10 +172,20 @@ func HandleSiteUpload(store *db.Store, siteID int64, files []*multipart.FileHead
 	if err != nil {
 		return nil, err
 	}
+
+	destRoot := root
+	var stagingDir string
 	if opts.CleanBeforeExtract {
-		if err := cleanDirectoryContents(root); err != nil {
-			return nil, fmt.Errorf("清空站点旧文件失败: %w", err)
+		// Extract and validate all uploaded files in a staging directory BEFORE deleting existing site files.
+		stagingDir, err = os.MkdirTemp(filepath.Dir(root), ".vpshub-stage-*")
+		if err != nil {
+			stagingDir, err = os.MkdirTemp("", "vpshub-stage-*")
+			if err != nil {
+				return nil, fmt.Errorf("创建临时暂存目录失败: %w", err)
+			}
 		}
+		defer os.RemoveAll(stagingDir)
+		destRoot = stagingDir
 	}
 
 	res := &SiteUploadResult{RootPath: root}
@@ -193,18 +203,86 @@ func HandleSiteUpload(store *db.Store, siteID int64, files []*multipart.FileHead
 		var procErr error
 		switch {
 		case strings.HasSuffix(lower, ".zip"):
-			procErr = extractUploadedZip(f, fh.Size, root, opts.StripTopDir, res)
+			procErr = extractUploadedZip(f, fh.Size, destRoot, opts.StripTopDir, res)
 		case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz"):
-			procErr = extractUploadedTarGz(f, root, opts.StripTopDir, res)
+			procErr = extractUploadedTarGz(f, destRoot, opts.StripTopDir, res)
 		default:
-			procErr = saveUploadedRegularFile(f, name, root, res)
+			procErr = saveUploadedRegularFile(f, name, destRoot, res)
 		}
 		_ = f.Close()
 		if procErr != nil {
 			return nil, procErr
 		}
 	}
+
+	if opts.CleanBeforeExtract {
+		if err := cleanDirectoryContents(root); err != nil {
+			return nil, fmt.Errorf("清空站点旧文件失败: %w", err)
+		}
+		if err := moveOrCopyDirContents(stagingDir, root); err != nil {
+			return nil, fmt.Errorf("部署新站点文件失败: %w", err)
+		}
+	}
 	return res, nil
+}
+
+func moveOrCopyDirContents(srcDir, dstDir string) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		src := filepath.Join(srcDir, e.Name())
+		dst := filepath.Join(dstDir, e.Name())
+		if err := os.Rename(src, dst); err == nil {
+			continue
+		}
+		if err := copyEntryRecursive(src, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyEntryRecursive(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		if err := os.MkdirAll(dst, info.Mode().Perm()|0755); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if err := copyEntryRecursive(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+				return err
+			}
+		}
+		return os.Chmod(dst, info.Mode().Perm()|0755)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	mode := info.Mode().Perm() | 0644
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, mode)
 }
 
 func cleanDirectoryContents(dir string) error {

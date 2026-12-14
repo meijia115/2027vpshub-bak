@@ -137,3 +137,20 @@ func TestServerEndToEndAuthAndSettings(t *testing.T) {
 		t.Fatalf("expected 401 after logout, got %d", meRec.Code)
 	}
 }
+
+func TestStripHostPort(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"1.2.3.4:34567", "1.2.3.4"},
+		{"[2001:db8::1]:34567", "2001:db8::1"},
+		{"panel.example.com:443", "panel.example.com"},
+		{"1.2.3.4", "1.2.3.4"},
+	}
+	for _, tc := range cases {
+		if got := stripHostPort(tc.in); got != tc.want {
+			t.Fatalf("stripHostPort(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -140,9 +142,18 @@ func (s *Server) handleTrafficSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTrafficRecover(w http.ResponseWriter, r *http.Request) {
+	opts := firewall.RecoverOptions{}
+	if err := decodeJSON(r, &opts); err != nil {
+		if errors.Is(err, io.EOF) {
+			opts.BypassCurrentMonth = true
+		} else {
+			writeError(w, http.StatusBadRequest, "请求体 JSON 格式错误")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := firewall.RecoverFromTrip(ctx, s.store, s.runner, s.keepaliveEng); err != nil {
+	if err := firewall.RecoverFromTripWithOptions(ctx, s.store, s.runner, s.keepaliveEng, s.xrayCircuitCtrl(), opts); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

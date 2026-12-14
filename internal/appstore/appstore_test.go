@@ -497,3 +497,84 @@ func TestPHP83StaticInstallConfAndUninstallNoAPT(t *testing.T) {
 		t.Fatalf("expected nobody/nobody fallback, got %s/%s", u, g)
 	}
 }
+
+func TestServiceActionBlocksStopWhenMigrated443(t *testing.T) {
+	store, paths := newTestStore(t)
+	runner := &fakeRunner{}
+	inst := NewInstaller(paths, store, runner, nil)
+	ctx := context.Background()
+
+	// Not migrated yet: stop xray/caddy is permitted.
+	if err := inst.ServiceAction(ctx, "xray", "stop"); err != nil {
+		t.Fatalf("expected stop xray allowed before 443 migration, got: %v", err)
+	}
+	if err := inst.ServiceAction(ctx, "caddy", "stop"); err != nil {
+		t.Fatalf("expected stop caddy allowed before 443 migration, got: %v", err)
+	}
+
+	for _, val := range []string{"true", "1"} {
+		if err := store.SetSetting(config.SettingPanelMigrated443, val, false); err != nil {
+			t.Fatal(err)
+		}
+		beforeCmds := len(runner.cmds)
+		if err := inst.ServiceAction(ctx, "xray", "stop"); err == nil || !strings.Contains(err.Error(), "443") {
+			t.Fatalf("expected stop xray blocked when migrated443=%s, got: %v", val, err)
+		}
+		if err := inst.ServiceAction(ctx, "caddy", "stop"); err == nil || !strings.Contains(err.Error(), "443") {
+			t.Fatalf("expected stop caddy blocked when migrated443=%s, got: %v", val, err)
+		}
+		if len(runner.cmds) != beforeCmds {
+			t.Fatalf("blocked stop must not invoke systemctl, got new cmds: %+v", runner.cmds[beforeCmds:])
+		}
+	}
+
+	// restart/reload/start remain permitted even when migrated to 443.
+	if err := inst.ServiceAction(ctx, "xray", "restart"); err != nil {
+		t.Fatalf("expected restart xray allowed, got: %v", err)
+	}
+	if err := inst.ServiceAction(ctx, "caddy", "reload"); err != nil {
+		t.Fatalf("expected reload caddy allowed, got: %v", err)
+	}
+	if err := inst.ServiceAction(ctx, "caddy", "start"); err != nil {
+		t.Fatalf("expected start caddy allowed, got: %v", err)
+	}
+}
+
+func TestUninstallResetsNodeEnabledState(t *testing.T) {
+	store, paths := newTestStore(t)
+	if err := SeedCatalog(store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO hysteria_config (id, enabled, hop_ports) VALUES (1, 1, '20000-30000')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO dae_config (id, enabled) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{}
+	inst := NewInstaller(paths, store, runner, nil)
+	ctx := context.Background()
+
+	if err := inst.Uninstall(ctx, "hysteria"); err != nil {
+		t.Fatalf("Uninstall hysteria failed: %v", err)
+	}
+	var hy2Enabled int
+	if err := store.DB().QueryRow(`SELECT enabled FROM hysteria_config WHERE id = 1`).Scan(&hy2Enabled); err != nil {
+		t.Fatal(err)
+	}
+	if hy2Enabled != 0 {
+		t.Fatalf("expected hysteria_config.enabled=0 after uninstall, got %d", hy2Enabled)
+	}
+
+	if err := inst.Uninstall(ctx, "dae"); err != nil {
+		t.Fatalf("Uninstall dae failed: %v", err)
+	}
+	var daeEnabled int
+	if err := store.DB().QueryRow(`SELECT enabled FROM dae_config WHERE id = 1`).Scan(&daeEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if daeEnabled != 0 {
+		t.Fatalf("expected dae_config.enabled=0 after uninstall, got %d", daeEnabled)
+	}
+}

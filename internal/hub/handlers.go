@@ -88,6 +88,7 @@ func (s *Server) buildMux() http.Handler {
 	// Phase 4: Node Management (Xray 2026 + Hysteria 2 2026 + dae native geoip.dat)
 	protected.HandleFunc("GET /api/nodes/xray", s.handleXrayGet)
 	protected.HandleFunc("PUT /api/nodes/xray", s.handleXraySave)
+	protected.HandleFunc("POST /api/nodes/xray/preset", s.handleXrayPreset)
 	protected.HandleFunc("POST /api/nodes/xray/gen-keys", s.handleXrayGenKeys)
 	protected.HandleFunc("POST /api/nodes/xray/gen-mldsa65", s.handleXrayGenMLDSA65)
 	protected.HandleFunc("POST /api/nodes/xray/gen-vlessenc", s.handleXrayGenVLESS)
@@ -96,6 +97,7 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("GET /api/nodes/xray/links", s.handleXrayLinks)
 	protected.HandleFunc("GET /api/nodes/hysteria", s.handleHysteriaGet)
 	protected.HandleFunc("PUT /api/nodes/hysteria", s.handleHysteriaSave)
+	protected.HandleFunc("POST /api/nodes/hysteria/preset", s.handleHysteriaPreset)
 	protected.HandleFunc("POST /api/nodes/hysteria/scale-quic", s.handleHysteriaScaleQUIC)
 	protected.HandleFunc("GET /api/nodes/hysteria/preview", s.handleHysteriaPreview)
 	protected.HandleFunc("GET /api/nodes/hysteria/links", s.handleHysteriaLinks)
@@ -132,6 +134,7 @@ func (s *Server) buildMux() http.Handler {
 	// Phase 6: Encrypted GitHub Release Backup & Restore
 	protected.HandleFunc("GET /api/backup/status", s.handleBackupStatus)
 	protected.HandleFunc("PUT /api/backup/config", s.handleBackupSaveConfig)
+	protected.HandleFunc("POST /api/backup/test-github", s.handleBackupTestGitHub)
 	protected.HandleFunc("POST /api/backup/run", s.handleBackupRun)
 	protected.HandleFunc("GET /api/backup/github-releases", s.handleBackupGitHubReleases)
 	protected.HandleFunc("POST /api/backup/inspect-github", s.handleBackupInspectGitHub)
@@ -593,7 +596,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 	sess, _ := auth.SessionFromContext(r.Context())
 	var req struct {
-		To string `json:"to"`
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		From     string `json:"from"`
+		To       string `json:"to"`
+		TLSMode  string `json:"tls_mode"`
 	}
 	_ = decodeJSON(r, &req)
 
@@ -602,13 +611,37 @@ func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取 SMTP 配置失败")
 		return
 	}
-	if strings.TrimSpace(req.To) != "" {
-		cfg.To = strings.TrimSpace(req.To)
+	if h := strings.TrimSpace(req.Host); h != "" {
+		cfg.Host = h
+	}
+	if req.Port > 0 && req.Port <= 65535 {
+		cfg.Port = req.Port
+	}
+	if u := strings.TrimSpace(req.Username); u != "" {
+		cfg.Username = u
+	}
+	if req.Password != "" {
+		cfg.Password = req.Password
+	}
+	if f := strings.TrimSpace(req.From); f != "" {
+		cfg.From = f
+	}
+	if t := strings.TrimSpace(req.To); t != "" {
+		cfg.To = t
+	}
+	if m := strings.TrimSpace(req.TLSMode); m != "" {
+		cfg.TLSMode = m
 	}
 
 	hostInfo := sys.CollectHostInfo(r.Context())
 	port, _ := s.store.GetSettingOrDefault(config.SettingPanelPort, "")
-	entryURL := fmt.Sprintf("https://%s:%s/%s/", hostInfo.PublicIPv4, port, s.getEntryPath())
+	entryPath := s.getEntryPath()
+	entryURL := fmt.Sprintf("https://%s:%s/%s/", hostInfo.PublicIPv4, port, entryPath)
+	migratedStr, _ := s.store.GetSettingOrDefault(config.SettingPanelMigrated443, "false")
+	panelDomain, _ := s.store.GetSettingOrDefault(config.SettingPanelDomain, "")
+	if (migratedStr == "true" || migratedStr == "1") && strings.TrimSpace(panelDomain) != "" {
+		entryURL = fmt.Sprintf("https://%s/%s/", strings.TrimSpace(panelDomain), entryPath)
+	}
 	htmlBody := notify.RenderTestEmail(hostInfo.Hostname, entryURL, s.buildInfo.Version)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)

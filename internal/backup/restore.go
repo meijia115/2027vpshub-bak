@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +24,16 @@ import (
 
 // InspectResult summarizes decrypted manifest metadata and cross-architecture warnings before restore.
 type InspectResult struct {
-	Manifest         Manifest `json:"manifest"`
-	HostArch         string   `json:"host_arch"`
-	CrossArch        bool     `json:"cross_arch"`
-	CrossArchWarning string   `json:"cross_arch_warning,omitempty"`
-	HasPGDump        bool     `json:"has_pg_dump"`
-	PGVersion        string   `json:"pg_version,omitempty"`
+	Manifest            Manifest `json:"manifest"`
+	HostArch            string   `json:"host_arch"`
+	CrossArch           bool     `json:"cross_arch"`
+	CrossArchWarning    string   `json:"cross_arch_warning,omitempty"`
+	HasPGDump           bool     `json:"has_pg_dump"`
+	PGVersion           string   `json:"pg_version,omitempty"`
+	RestoredPanelDomain string   `json:"restored_panel_domain,omitempty"`
+	RestoredEntryPath   string   `json:"restored_entry_path,omitempty"`
+	RestoredPanelPort   string   `json:"restored_panel_port,omitempty"`
+	RestoredMigrated443 bool     `json:"restored_migrated_443,omitempty"`
 }
 
 // RestoreOptions controls destructive restore sub-steps.
@@ -136,6 +141,11 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 	_ = os.Remove(paths.DBPath + "-wal")
 	_ = os.Remove(paths.DBPath + "-shm")
 
+	meta, err := inspectRestoredStore(paths)
+	if err != nil {
+		return nil, err
+	}
+
 	_ = writeTarget("core/panel.crt", paths.PanelCertPath, 0644)
 	_ = writeTarget("core/panel.key", paths.PanelKeyPath, 0600)
 	_ = writeTarget("configs/caddy/Caddyfile", paths.CaddyfilePath, 0644)
@@ -176,9 +186,23 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 		}
 	}
 
-	// 4. Reload active systemd services if present
+	// 4. Reload systemd services (caddy + DB-enabled node engines + active optional services)
 	sd := sys.NewSystemdManager(runner)
-	for _, svc := range []string{"caddy", "xray", "hysteria-server", "dae", "teldrive", "rclone-webdav", "aria2", "openlist"} {
+	enabledServices := map[string]bool{
+		"caddy":           true,
+		"xray":            meta.xrayEnabled,
+		"hysteria-server": meta.hy2Enabled,
+		"dae":             meta.daeEnabled,
+	}
+	for _, svc := range []string{"caddy", "xray", "hysteria-server", "dae"} {
+		if !enabledServices[svc] {
+			continue
+		}
+		if st := sd.Status(ctx, svc); st.Installed {
+			_ = sd.Restart(ctx, svc)
+		}
+	}
+	for _, svc := range []string{"teldrive", "rclone-webdav", "aria2", "openlist"} {
 		if st := sd.Status(ctx, svc); st.Installed && st.ActiveState == "active" {
 			_ = sd.Restart(ctx, svc)
 		}
@@ -191,13 +215,80 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 		warn = fmt.Sprintf("跨架构提示（%s -> %s）：配置已还原，请至软件商店按本机架构重装二进制组件。", m.Arch, hostArch)
 	}
 	return &InspectResult{
-		Manifest:         m,
-		HostArch:         hostArch,
-		CrossArch:        crossArch,
-		CrossArchWarning: warn,
-		HasPGDump:        m.HasPGDump,
-		PGVersion:        m.PGVersion,
+		Manifest:            m,
+		HostArch:            hostArch,
+		CrossArch:           crossArch,
+		CrossArchWarning:    warn,
+		HasPGDump:           m.HasPGDump,
+		PGVersion:           m.PGVersion,
+		RestoredPanelDomain: meta.panelDomain,
+		RestoredEntryPath:   meta.entryPath,
+		RestoredPanelPort:   meta.panelPort,
+		RestoredMigrated443: meta.migrated443,
 	}, nil
+}
+
+type restoredStoreMeta struct {
+	panelDomain string
+	entryPath   string
+	panelPort   string
+	migrated443 bool
+	xrayEnabled bool
+	hy2Enabled  bool
+	daeEnabled  bool
+}
+
+func inspectRestoredStore(paths config.Paths) (restoredStoreMeta, error) {
+	var meta restoredStoreMeta
+	if _, statErr := os.Stat(paths.MasterKeyPath); statErr != nil {
+		return meta, fmt.Errorf("缺少还原后的 master.key: %w", statErr)
+	}
+	masterKey, err := crypto.LoadOrCreateMasterKey(paths.MasterKeyPath)
+	if err != nil {
+		return meta, fmt.Errorf("读取还原后的 master.key 失败: %w", err)
+	}
+	restoredStore, err := db.Open(paths.DBPath, masterKey)
+	if err != nil {
+		return meta, fmt.Errorf("使用还原后的 master.key 打开新数据库失败: %w", err)
+	}
+	defer restoredStore.Close()
+
+	var encSample string
+	qErr := restoredStore.DB().QueryRow(`SELECT value FROM settings WHERE is_encrypted = 1 AND value != '' LIMIT 1`).Scan(&encSample)
+	if qErr == nil && encSample != "" {
+		if _, decErr := restoredStore.Decrypt(encSample); decErr != nil {
+			return meta, fmt.Errorf("还原后的 master.key 无法解密数据库密文: %w", decErr)
+		}
+	} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return meta, fmt.Errorf("校验还原数据库加密字段失败: %w", qErr)
+	}
+
+	if meta.panelDomain, err = restoredStore.GetSettingOrDefault(config.SettingPanelDomain, ""); err != nil {
+		return meta, fmt.Errorf("读取还原后 panel_domain 失败: %w", err)
+	}
+	if meta.entryPath, err = restoredStore.GetSettingOrDefault(config.SettingPanelEntryPath, ""); err != nil {
+		return meta, fmt.Errorf("读取还原后 panel_entry_path 失败: %w", err)
+	}
+	if meta.panelPort, err = restoredStore.GetSettingOrDefault(config.SettingPanelPort, ""); err != nil {
+		return meta, fmt.Errorf("读取还原后 panel_port 失败: %w", err)
+	}
+	migratedStr, err := restoredStore.GetSettingOrDefault(config.SettingPanelMigrated443, "false")
+	if err != nil {
+		return meta, fmt.Errorf("读取还原后 panel_migrated_443 失败: %w", err)
+	}
+	meta.migrated443 = migratedStr == "true" || migratedStr == "1"
+
+	var xrayEn, hy2En, daeEn int
+	if err := restoredStore.DB().QueryRow(`SELECT enabled FROM xray_config WHERE id = 1`).Scan(&xrayEn); err == nil {
+		meta.xrayEnabled = xrayEn == 1
+	}
+	if err := restoredStore.DB().QueryRow(`SELECT enabled FROM hysteria_config WHERE id = 1`).Scan(&hy2En); err == nil {
+		meta.hy2Enabled = hy2En == 1
+	}
+	if err := restoredStore.DB().QueryRow(`SELECT enabled FROM dae_config WHERE id = 1`).Scan(&daeEn); err == nil {
+		meta.daeEnabled = daeEn == 1
+	}
+	return meta, nil
 }
 
 func restoreExternalPostgres(ctx context.Context, paths config.Paths, runner sys.Runner, dumpBytes []byte, pgVer string, logFn func(string)) error {

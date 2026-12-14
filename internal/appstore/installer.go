@@ -712,10 +712,16 @@ func (in *Installer) Uninstall(ctx context.Context, slug string) error {
 	switch slug {
 	case "hysteria":
 		in.cleanupHysteriaPortHopping(ctx)
+		if in.store != nil {
+			_, _ = in.store.DB().Exec(`UPDATE hysteria_config SET enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id = 1`)
+		}
 		_ = os.Remove("/usr/local/bin/hysteria")
 		_ = os.Remove(filepath.Join(in.paths.SystemdDir, "hysteria-server.service"))
 	case "dae":
 		in.cleanupDaeNetwork(ctx)
+		if in.store != nil {
+			_, _ = in.store.DB().Exec(`UPDATE dae_config SET enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id = 1`)
+		}
 		_ = os.Remove("/usr/local/bin/dae")
 		_ = os.Remove(filepath.Join(in.paths.SystemdDir, "dae.service"))
 	case "teldrive":
@@ -751,6 +757,11 @@ func (in *Installer) Uninstall(ctx context.Context, slug string) error {
 }
 
 func (in *Installer) cleanupHysteriaPortHopping(ctx context.Context) {
+	var hopPorts string
+	if in.store != nil {
+		_ = in.store.DB().QueryRow(`SELECT hop_ports FROM hysteria_config WHERE id = 1`).Scan(&hopPorts)
+	}
+	portRange := parseHopPortRangeColon(hopPorts)
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		if !sys.CommandExists(bin) {
 			continue
@@ -758,11 +769,32 @@ func (in *Installer) cleanupHysteriaPortHopping(ctx context.Context) {
 		_, _ = in.runner.Run(ctx, bin, "-t", "nat", "-D", "PREROUTING", "-j", "VPSHUB_HY2_HOP")
 		_, _ = in.runner.Run(ctx, bin, "-t", "nat", "-F", "VPSHUB_HY2_HOP")
 		_, _ = in.runner.Run(ctx, bin, "-t", "nat", "-X", "VPSHUB_HY2_HOP")
+		if portRange != "" {
+			_, _ = in.runner.Run(ctx, bin, "-D", "VPSHUB_IN", "-p", "udp", "--dport", portRange, "-j", "ACCEPT")
+		}
 	}
 	if sys.CommandExists("netfilter-persistent") {
 		_, _ = in.runner.Run(ctx, "netfilter-persistent", "save")
 	}
 	in.emit("hysteria", "已清理防火墙 VPSHUB_HY2_HOP 端口跳跃规则")
+}
+
+func parseHopPortRangeColon(spec string) string {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return ""
+	}
+	spec = strings.ReplaceAll(spec, ":", "-")
+	parts := strings.Split(spec, "-")
+	if len(parts) != 2 {
+		return ""
+	}
+	s, e1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	e, e2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if e1 != nil || e2 != nil || s < 1 || e > 65535 || s >= e {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", s, e)
 }
 
 func (in *Installer) cleanupDaeNetwork(ctx context.Context) {
@@ -777,6 +809,12 @@ func (in *Installer) ServiceAction(ctx context.Context, slug, action string) err
 	spec, ok := CatalogSpec(slug)
 	if !ok || spec.ServiceName == "" {
 		return fmt.Errorf("%s 无关联的 systemd 服务", slug)
+	}
+	if action == "stop" && (slug == "xray" || slug == "caddy") && in.store != nil {
+		migratedStr, _ := in.store.GetSettingOrDefault(config.SettingPanelMigrated443, "false")
+		if migratedStr == "true" || migratedStr == "1" {
+			return errors.New("面板已迁移至 443 端口，禁止停止核心底座组件（否则将导致控制面板断联），请使用重启或重载")
+		}
 	}
 	sd := sys.NewSystemdManager(in.runner)
 	switch action {

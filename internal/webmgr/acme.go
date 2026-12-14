@@ -360,6 +360,10 @@ func RenewCertificate(ctx context.Context, paths config.Paths, store *db.Store, 
 
 	publish("acme_log", domain, "正在执行证书续期...")
 	res, renewErr := runACME(ctx, runner, dnsEnv, acmeBin, "--renew", "-d", domain, "--ecc", "--force")
+	if renewErr != nil && shouldFallbackNonECC(res, renewErr) {
+		publish("acme_log", domain, "未找到 ECC 证书目录，尝试以标准 RSA/非 ECC 模式续期...")
+		res, renewErr = runACME(ctx, runner, dnsEnv, acmeBin, "--renew", "-d", domain, "--force")
+	}
 	if renewErr != nil {
 		errMsg := formatACMEErrorDetail(res, renewErr)
 		_, _ = store.DB().Exec(`UPDATE certificates SET last_renew_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, errMsg, certID)
@@ -367,8 +371,16 @@ func RenewCertificate(ctx context.Context, paths config.Paths, store *db.Store, 
 		return fmt.Errorf("续期失败: %s", errMsg)
 	}
 
-	_, _ = runACME(ctx, runner, nil, acmeBin, "--install-cert", "-d", domain, "--ecc",
-		"--fullchain-file", certPath, "--key-file", keyPath)
+	if _, instErr := runACME(ctx, runner, nil, acmeBin, "--install-cert", "-d", domain, "--ecc",
+		"--fullchain-file", certPath, "--key-file", keyPath); instErr != nil {
+		if res2, instErr2 := runACME(ctx, runner, nil, acmeBin, "--install-cert", "-d", domain,
+			"--fullchain-file", certPath, "--key-file", keyPath); instErr2 != nil {
+			errMsg := formatACMEErrorDetail(res2, instErr2)
+			_, _ = store.DB().Exec(`UPDATE certificates SET last_renew_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, errMsg, certID)
+			publish("acme_log", domain, "安装续期证书失败: "+errMsg)
+			return fmt.Errorf("安装续期证书失败: %s", errMsg)
+		}
+	}
 	_ = os.Chmod(certPath, 0644)
 	_ = os.Chmod(keyPath, 0640)
 
@@ -402,6 +414,14 @@ func DeleteCertificate(ctx context.Context, paths config.Paths, store *db.Store,
 	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM sites WHERE is_panel = 1 AND (domain = ? OR cert_domain = ?)`, domain, domain).Scan(&siteRefCount)
 	if siteRefCount > 0 {
 		return fmt.Errorf("证书 %s 正被面板入口域名引用，无法删除", domain)
+	}
+
+	var normalSiteRefs int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM sites WHERE is_panel = 0 AND (domain = ? OR cert_domain = ?)`, domain, domain).Scan(&normalSiteRefs); err != nil {
+		return err
+	}
+	if normalSiteRefs > 0 {
+		return fmt.Errorf("证书 %s 正被 %d 个网站引用，请先在「网站管理」更换证书或删除对应站点后再删除", domain, normalSiteRefs)
 	}
 
 	var hy2Enabled int
@@ -657,4 +677,14 @@ func reloadServicesAfterCert(ctx context.Context, paths config.Paths, store *db.
 	if st := sd.Status(ctx, "hysteria-server"); st.ActiveState == "active" {
 		_ = sd.Restart(ctx, "hysteria-server")
 	}
+}
+
+func shouldFallbackNonECC(res sys.CommandResult, err error) bool {
+	detail := strings.ToLower(formatACMEErrorDetail(res, err))
+	for _, needle := range []string{"is not an issued domain", "not found", "no such file", "cannot find"} {
+		if strings.Contains(detail, needle) {
+			return true
+		}
+	}
+	return false
 }

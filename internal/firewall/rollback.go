@@ -62,6 +62,21 @@ func (rm *RollbackManager) SetTimeoutForTest(d time.Duration) {
 
 // BeginChangeWithDeadMan snapshots active iptables + DB rules, runs applyFn, and arms a 30s auto-rollback timer.
 func (rm *RollbackManager) BeginChangeWithDeadMan(ctx context.Context, applyFn func() error) (*Snapshot, error) {
+	pendings, err := rm.listPendingSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	for _, p := range pendings {
+		if now.After(p.expiresAt) {
+			if rbErr := rm.executeRollback(ctx, p.token); rbErr != nil {
+				return nil, fmt.Errorf("rollback expired firewall snapshot %s: %w", p.token, rbErr)
+			}
+		} else {
+			return nil, errors.New("当前存在待确认的防火墙变更，请先点击「确认保留」或等待倒计时自动回滚后再操作")
+		}
+	}
+
 	if err := SeedSystemRules(rm.store); err != nil {
 		return nil, err
 	}
@@ -96,12 +111,8 @@ func (rm *RollbackManager) BeginChangeWithDeadMan(ctx context.Context, applyFn f
 	timeout := rm.timeout
 	rm.mu.Unlock()
 
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	expiresAt := now.Add(timeout)
-
-	// Supersede any older pending snapshot so only one confirmation banner is active
-	_, _ = rm.store.DB().Exec(`UPDATE firewall_snapshots SET status = 'confirmed' WHERE status = 'pending'`)
-	rm.cancelAllTimers()
 
 	res, err := rm.store.DB().Exec(`
 		INSERT INTO firewall_snapshots (token, ipv4_rules_dump, ipv6_rules_dump, db_rules_json, status, expires_at)
@@ -185,6 +196,60 @@ func (rm *RollbackManager) PendingSnapshot() (*Snapshot, error) {
 	return &s, nil
 }
 
+// RecoverPendingSnapshots rolls back expired pending snapshots and re-arms timers for unexpired ones on startup.
+func (rm *RollbackManager) RecoverPendingSnapshots(ctx context.Context) error {
+	pendings, err := rm.listPendingSnapshots()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, p := range pendings {
+		if !p.expiresAt.After(now) {
+			if rbErr := rm.executeRollback(ctx, p.token); rbErr != nil {
+				return rbErr
+			}
+			continue
+		}
+		rem := p.expiresAt.Sub(now)
+		token := p.token
+		rm.mu.Lock()
+		if oldTimer, ok := rm.timers[token]; ok {
+			oldTimer.Stop()
+		}
+		rm.timers[token] = time.AfterFunc(rem, func() {
+			_ = rm.executeRollback(context.Background(), token)
+		})
+		rm.mu.Unlock()
+	}
+	return nil
+}
+
+type pendingSnapshotMeta struct {
+	token     string
+	expiresAt time.Time
+}
+
+func (rm *RollbackManager) listPendingSnapshots() ([]pendingSnapshotMeta, error) {
+	rows, err := rm.store.DB().Query(`
+		SELECT token, expires_at FROM firewall_snapshots
+		WHERE status = 'pending' ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query pending firewall snapshots: %w", err)
+	}
+	defer rows.Close()
+
+	var list []pendingSnapshotMeta
+	for rows.Next() {
+		var item pendingSnapshotMeta
+		if err := rows.Scan(&item.token, &item.expiresAt); err != nil {
+			return nil, err
+		}
+		list = append(list, item)
+	}
+	return list, rows.Err()
+}
+
 func (rm *RollbackManager) executeRollback(ctx context.Context, token string) error {
 	rm.mu.Lock()
 	if t, ok := rm.timers[token]; ok {
@@ -235,13 +300,4 @@ func (rm *RollbackManager) executeRollback(ctx context.Context, token string) er
 	_, _ = rm.store.DB().Exec(`UPDATE firewall_snapshots SET status = 'rolled_back' WHERE token = ?`, token)
 	_ = rm.store.AddAuditLog("system", "firewall_deadman_rollback", token, "auto rolled back after 30s unconfirmed", "127.0.0.1", "ok")
 	return nil
-}
-
-func (rm *RollbackManager) cancelAllTimers() {
-	rm.mu.Lock()
-	for k, t := range rm.timers {
-		t.Stop()
-		delete(rm.timers, k)
-	}
-	rm.mu.Unlock()
 }
