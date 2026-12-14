@@ -49,7 +49,7 @@ func DefaultPaths() Paths {
 		CaddySitesDir:      "/etc/caddy/sites-enabled",
 		XrayConfigPath:     "/usr/local/etc/xray/config.json",
 		HysteriaConfigPath: "/etc/hysteria/config.yaml",
-		DaeConfigPath:      "/etc/dae/config.dae",
+		DaeConfigPath:      "/usr/local/etc/dae/config.dae",
 		DaeGeoIPPath:       "/usr/local/share/dae/geoip.dat",
 		SystemdDir:         "/etc/systemd/system",
 		TeldriveConfigPath: "/etc/teldrive/config.toml",

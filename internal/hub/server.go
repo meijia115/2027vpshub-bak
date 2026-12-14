@@ -14,6 +14,7 @@ import (
 	"github.com/meijia115/2027vpshub/internal/auth"
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/db"
+	"github.com/meijia115/2027vpshub/internal/nodemgr"
 	"github.com/meijia115/2027vpshub/internal/sys"
 	"github.com/meijia115/2027vpshub/internal/webmgr"
 )
@@ -151,6 +152,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	webmgr.StartCertScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish)
+	nodemgr.StartDaeProbeScheduler(ctx, s.store)
 
 	errCh := make(chan error, 1)
 	go func() {
