@@ -99,6 +99,16 @@
           api.toast(payload.message);
         } catch (_) {}
       });
+      eventSource.addEventListener("appstore_log", function (ev) {
+        try {
+          window.dispatchEvent(new CustomEvent("vpshub:appstore_log", { detail: JSON.parse(ev.data) }));
+        } catch (_) {}
+      });
+      eventSource.addEventListener("appstore_done", function (ev) {
+        try {
+          window.dispatchEvent(new CustomEvent("vpshub:appstore_done", { detail: JSON.parse(ev.data) }));
+        } catch (_) {}
+      });
     } catch (_) {}
   }
 
@@ -108,8 +118,8 @@
       btn.classList.toggle("active", btn.getAttribute("data-tab") === tab);
     });
     var container = document.getElementById("module-container");
-    if (tab === "settings" && global.VpsModules && global.VpsModules.settings) {
-      global.VpsModules.settings(container);
+    if (global.VpsModules && global.VpsModules[tab]) {
+      global.VpsModules[tab](container);
       return;
     }
     var meta = MODULE_META[tab] || MODULE_META.store;

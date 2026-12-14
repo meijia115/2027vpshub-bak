@@ -48,6 +48,27 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("GET /api/audit-logs", s.handleAuditLogs)
 	protected.Handle("GET /api/events", s.sse)
 
+	// Phase 2: Software Store + Release Registry + Install Wizards
+	protected.HandleFunc("GET /api/appstore/packages", s.handleAppstoreList)
+	protected.HandleFunc("POST /api/appstore/check-updates", s.handleAppstoreCheckUpdates)
+	protected.HandleFunc("GET /api/appstore/packages/{slug}/preflight", s.handleAppstorePreflight)
+	protected.HandleFunc("POST /api/appstore/swap", s.handleAppstoreCreateSwap)
+	protected.HandleFunc("POST /api/appstore/packages/{slug}/install", s.handleAppstoreInstall)
+	protected.HandleFunc("POST /api/appstore/batch-install", s.handleAppstoreBatchInstall)
+	protected.HandleFunc("POST /api/appstore/packages/{slug}/uninstall", s.handleAppstoreUninstall)
+	protected.HandleFunc("POST /api/appstore/packages/{slug}/service", s.handleAppstoreServiceAction)
+	protected.HandleFunc("GET /api/appstore/packages/{slug}/logs", s.handleAppstoreServiceLogs)
+	protected.HandleFunc("PUT /api/appstore/packages/{slug}/registry", s.handleAppstoreUpdateRegistry)
+	protected.HandleFunc("GET /api/appstore/teldrive", s.handleTeldriveGet)
+	protected.HandleFunc("POST /api/appstore/teldrive/test-pg", s.handleTeldriveTestPG)
+	protected.HandleFunc("POST /api/appstore/teldrive/gen-keys", s.handleTeldriveGenKeys)
+	protected.HandleFunc("POST /api/appstore/teldrive/stage1", s.handleTeldriveStage1)
+	protected.HandleFunc("POST /api/appstore/teldrive/stage2", s.handleTeldriveStage2)
+	protected.HandleFunc("GET /api/appstore/aria2", s.handleAria2Get)
+	protected.HandleFunc("PUT /api/appstore/aria2", s.handleAria2Save)
+	protected.HandleFunc("GET /api/appstore/openlist", s.handleOpenListGet)
+	protected.HandleFunc("PUT /api/appstore/openlist", s.handleOpenListSave)
+
 	mux.Handle("/api/", auth.RequireAuth(s.authMgr, auth.RequireCSRF(protected)))
 
 	return auth.SecurityHeaders(

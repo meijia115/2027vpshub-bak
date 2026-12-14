@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/meijia115/2027vpshub/internal/appstore"
 	"github.com/meijia115/2027vpshub/internal/auth"
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/db"
@@ -32,6 +33,11 @@ type Server struct {
 
 	pendingTOTPMu sync.Mutex
 	pendingTOTP   map[int64]pendingTOTPEntry
+
+	appJobsMu      sync.Mutex
+	appJobs        map[string]bool
+	manifestMu     sync.RWMutex
+	cachedManifest *appstore.DepsManifest
 }
 
 // NewServer constructs a Server instance ready to handle requests or serve over HTTPS.
@@ -44,7 +50,36 @@ func NewServer(paths config.Paths, store *db.Store, buildInfo config.BuildInfo) 
 		sse:         NewSSEBroker(),
 		buildInfo:   buildInfo,
 		pendingTOTP: make(map[int64]pendingTOTPEntry),
+		appJobs:     make(map[string]bool),
 	}
+}
+
+func (s *Server) tryBeginInstallJob(slug string) bool {
+	s.appJobsMu.Lock()
+	defer s.appJobsMu.Unlock()
+	if s.appJobs[slug] {
+		return false
+	}
+	s.appJobs[slug] = true
+	return true
+}
+
+func (s *Server) endInstallJob(slug string) {
+	s.appJobsMu.Lock()
+	delete(s.appJobs, slug)
+	s.appJobsMu.Unlock()
+}
+
+func (s *Server) cacheManifest(m *appstore.DepsManifest) {
+	s.manifestMu.Lock()
+	s.cachedManifest = m
+	s.manifestMu.Unlock()
+}
+
+func (s *Server) getCachedManifest() *appstore.DepsManifest {
+	s.manifestMu.RLock()
+	defer s.manifestMu.RUnlock()
+	return s.cachedManifest
 }
 
 // Handler builds the full HTTP handler chain (useful for integration tests with httptest).

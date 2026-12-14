@@ -26,6 +26,11 @@ type Paths struct {
 	DaeConfigPath      string
 	DaeGeoIPPath       string
 	SystemdDir         string
+	TeldriveConfigPath string
+	RcloneConfigPath   string
+	Aria2ConfigPath    string
+	OpenListDataDir    string
+	SwapFilePath       string
 }
 
 // DefaultPaths returns the production filesystem layout.
@@ -47,8 +52,19 @@ func DefaultPaths() Paths {
 		DaeConfigPath:      "/etc/dae/config.dae",
 		DaeGeoIPPath:       "/usr/local/share/dae/geoip.dat",
 		SystemdDir:         "/etc/systemd/system",
+		TeldriveConfigPath: "/etc/teldrive/config.toml",
+		RcloneConfigPath:   filepath.Join(base, "rclone.conf"),
+		Aria2ConfigPath:    "/etc/aria2/aria2.conf",
+		OpenListDataDir:    "/opt/openlist/data",
+		SwapFilePath:       "/swapfile",
 	}
 }
+
+// Snapshot repository defaults for Phase 2 dependency mirror.
+const (
+	DefaultSnapshotRepo = "meijia115/2027vpshub"
+	DefaultSnapshotTag  = "deps-snapshot-v1"
+)
 
 // Canonical setting keys stored in the SQLite settings table.
 const (
@@ -66,4 +82,8 @@ const (
 	SettingSMTPFrom    = "smtp_from"
 	SettingSMTPTo      = "smtp_to"
 	SettingSMTPTLSMode = "smtp_tls_mode"
+
+	SettingAria2RPCSecret = "aria2_rpc_secret_enc"
+	SettingAria2Dir       = "aria2_download_dir"
+	SettingOpenListPort   = "openlist_port"
 )
