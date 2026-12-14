@@ -127,6 +127,9 @@ func TestXrayTransportFlowClearingWildcardAndFSM(t *testing.T) {
 	if strings.Contains(string(xrayJSONBytes), "xtls-rprx-vision") {
 		t.Fatalf("rendered xhttp config.json must not contain flow:\n%s", string(xrayJSONBytes))
 	}
+	if strings.Contains(string(xrayJSONBytes), `"0.0.0.0"`) || strings.Contains(string(xrayJSONBytes), `"listen"`) {
+		t.Fatalf("rendered xray config.json must omit listen for dual-stack IPv4+IPv6:\n%s", string(xrayJSONBytes))
+	}
 
 	caddyBytes, err := os.ReadFile(paths.CaddyfilePath)
 	if err != nil {
@@ -160,6 +163,10 @@ func TestXrayTransportFlowClearingWildcardAndFSM(t *testing.T) {
 	caddyAfter, _ := os.ReadFile(paths.CaddyfilePath)
 	if strings.Contains(string(caddyAfter), "proxy_protocol") {
 		t.Fatalf("expected Caddyfile restored to State A when Xray disabled:\n%s", string(caddyAfter))
+	}
+	xrayColdBytes, _ := os.ReadFile(paths.XrayConfigPath)
+	if strings.Contains(string(xrayColdBytes), `"0.0.0.0"`) || strings.Contains(string(xrayColdBytes), `"listen"`) {
+		t.Fatalf("cold-start xray config.json must omit listen for dual-stack IPv4+IPv6:\n%s", string(xrayColdBytes))
 	}
 }
 

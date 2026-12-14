@@ -169,7 +169,6 @@ func writeColdStartXray(path string) error {
 		"inbounds": []map[string]any{
 			{
 				"tag":      "coldstart-443",
-				"listen":   "0.0.0.0",
 				"port":     443,
 				"protocol": "dokodemo-door",
 				"settings": map[string]any{

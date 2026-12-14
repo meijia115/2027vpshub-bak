@@ -255,10 +255,7 @@ func IssueCertificate(ctx context.Context, paths config.Paths, store *db.Store, 
 	publish("acme_log", domain, "正在向 CA 发起挑战并签发证书...")
 	res, err := runACME(ctx, runner, dnsEnv, acmeBin, args...)
 	if err != nil {
-		errMsg := strings.TrimSpace(res.Stderr)
-		if errMsg == "" {
-			errMsg = err.Error()
-		}
+		errMsg := formatACMEErrorDetail(res, err)
 		publish("acme_log", domain, "证书签发失败: "+errMsg)
 		return fmt.Errorf("acme.sh 签发失败: %s", errMsg)
 	}
@@ -275,7 +272,7 @@ func IssueCertificate(ctx context.Context, paths config.Paths, store *db.Store, 
 		// Retry without --ecc in case acme.sh stored RSA directory layout
 		if res2, instErr2 := runACME(ctx, runner, nil, acmeBin, "--install-cert", "-d", domain,
 			"--fullchain-file", certPath, "--key-file", keyPath); instErr2 != nil {
-			return fmt.Errorf("安装证书到 %s 失败: %v | %s", certDir, instErr2, res2.Stderr)
+			return fmt.Errorf("安装证书到 %s 失败: %s", certDir, formatACMEErrorDetail(res2, instErr2))
 		}
 	}
 	_ = os.Chmod(certPath, 0644)
@@ -364,10 +361,7 @@ func RenewCertificate(ctx context.Context, paths config.Paths, store *db.Store, 
 	publish("acme_log", domain, "正在执行证书续期...")
 	res, renewErr := runACME(ctx, runner, dnsEnv, acmeBin, "--renew", "-d", domain, "--ecc", "--force")
 	if renewErr != nil {
-		errMsg := strings.TrimSpace(res.Stderr)
-		if errMsg == "" {
-			errMsg = renewErr.Error()
-		}
+		errMsg := formatACMEErrorDetail(res, renewErr)
 		_, _ = store.DB().Exec(`UPDATE certificates SET last_renew_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, errMsg, certID)
 		publish("acme_log", domain, "续期失败: "+errMsg)
 		return fmt.Errorf("续期失败: %s", errMsg)
@@ -558,7 +552,7 @@ func ensureCAAccountRegistered(ctx context.Context, store *db.Store, runner sys.
 					"--register-account", "-m", email, "--server", "google",
 					"--eab-kid", kid, "--eab-hmac-key", hmac)
 				if err != nil {
-					return fmt.Errorf("GTS EAB 注册失败: %s", strings.TrimSpace(res.Stderr+" "+err.Error()))
+					return fmt.Errorf("GTS EAB 注册失败: %s", formatACMEErrorDetail(res, err))
 				}
 				_ = store.SetSetting(config.SettingACMEGTSRegDone, "true", false)
 			}
@@ -591,12 +585,44 @@ func resolveACMEBinary() string {
 }
 
 func runACME(ctx context.Context, runner sys.Runner, extraEnv []string, bin string, args ...string) (sys.CommandResult, error) {
-	if len(extraEnv) > 0 {
-		if er, ok := runner.(sys.EnvRunner); ok {
-			return er.RunWithEnv(ctx, extraEnv, bin, args...)
+	hasHome := false
+	for _, a := range args {
+		if a == "--home" {
+			hasHome = true
+			break
 		}
 	}
-	return runner.Run(ctx, bin, args...)
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, args...)
+	if !hasHome {
+		fullArgs = append(fullArgs, "--home", "/root/.acme.sh")
+	}
+	if len(extraEnv) > 0 {
+		if er, ok := runner.(sys.EnvRunner); ok {
+			return er.RunWithEnv(ctx, extraEnv, bin, fullArgs...)
+		}
+	}
+	return runner.Run(ctx, bin, fullArgs...)
+}
+
+func formatACMEErrorDetail(res sys.CommandResult, err error) string {
+	var parts []string
+	if s := strings.TrimSpace(res.Stderr); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(res.Stdout); s != "" {
+		parts = append(parts, s)
+	}
+	combined := strings.TrimSpace(strings.Join(parts, "\n"))
+	if combined == "" && err != nil {
+		combined = err.Error()
+	}
+	runes := []rune(combined)
+	const maxRunes = 1000
+	if len(runes) > maxRunes {
+		combined = "..." + string(runes[len(runes)-maxRunes:])
+	}
+	return combined
 }
 
 func loadExistingDNSCreds(store *db.Store, domain string) (map[string]string, error) {

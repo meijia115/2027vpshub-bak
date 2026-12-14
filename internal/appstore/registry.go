@@ -119,12 +119,13 @@ var builtinCatalog = []PackageCatalogSpec{
 		Slug:          "php83",
 		DisplayName:   "PHP 8.3 FPM",
 		Category:      "web",
-		Description:   "双轨安装：支持自定义静态包 URL，默认自动回退 Debian deb.sury.org / Ubuntu ondrej APT",
+		Description:   "纯静态单二进制 PHP 8.3 FPM（内置 50+ 扩展，由 GitHub 仓库快照分发，完全不依赖 APT）",
 		IsLocked:      false,
-		Repo:          "sury/php8.3-fpm",
+		Repo:          "meijia115/2027vpshub",
 		PinnedVersion: "8.3",
-		InstallMethod: "dual_track",
+		InstallMethod: "snapshot",
 		ServiceName:   "php8.3-fpm",
+		SupportsCheck: false,
 	},
 	{
 		Slug:          "acme",
@@ -413,7 +414,7 @@ func syncInstalledBinaries(ctx context.Context, store *db.Store) {
 		{slug: "rclone", bin: "/usr/local/bin/rclone"},
 		{slug: "openlist", bin: "/usr/local/bin/openlist"},
 		{slug: "acme", bin: "/root/.acme.sh/acme.sh"},
-		{slug: "php83", bin: "/usr/sbin/php-fpm8.3"},
+		{slug: "php83", bin: "/usr/local/bin/php-fpm8.3"},
 		{slug: "aria2", bin: "/usr/bin/aria2c"},
 		{slug: "keepalive", bin: "/usr/bin/chromium"},
 	}
@@ -423,12 +424,25 @@ func syncInstalledBinaries(ctx context.Context, store *db.Store) {
 		if err != nil || curStatus != "not_installed" {
 			continue
 		}
-		exists := sys.CommandExists(p.bin)
+		binPath := p.bin
+		exists := sys.CommandExists(binPath)
+		if !exists && p.slug == "php83" {
+			if sys.CommandExists("/usr/sbin/php-fpm8.3") {
+				binPath = "/usr/sbin/php-fpm8.3"
+				exists = true
+			}
+		}
 		if !exists && p.slug == "keepalive" {
-			exists = sys.CommandExists("/usr/bin/chromium-browser") || sys.CommandExists("/usr/bin/google-chrome")
+			for _, alt := range []string{"/usr/bin/chromium-browser", "/usr/bin/google-chrome"} {
+				if sys.CommandExists(alt) {
+					binPath = alt
+					exists = true
+					break
+				}
+			}
 		}
 		if exists {
-			ver := detectBinaryVersion(ctx, p.slug, p.bin)
+			ver := detectBinaryVersion(ctx, p.slug, binPath)
 			_ = setPackageState(store, p.slug, "installed", ver, "detected")
 		}
 	}

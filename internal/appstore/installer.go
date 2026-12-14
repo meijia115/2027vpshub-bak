@@ -47,11 +47,15 @@ type UpstreamUpdateInfo struct {
 
 // Installer orchestrates package preflight, installation, upgrades, rollback, and uninstall guardrails.
 type Installer struct {
-	paths   config.Paths
-	store   *db.Store
-	runner  sys.Runner
-	client  *http.Client
-	publish LogPublisher
+	paths         config.Paths
+	store         *db.Store
+	runner        sys.Runner
+	client        *http.Client
+	publish       LogPublisher
+	fileExistsFn  func(string) bool
+	phpBinPath    string
+	phpRunDir     string
+	procSwapsPath string
 }
 
 // NewInstaller constructs an Installer.
@@ -113,15 +117,65 @@ func (in *Installer) Preflight(ctx context.Context, slug string) PreflightResult
 	return res
 }
 
+func (in *Installer) baseDir() string {
+	if in.paths.BaseDir != "" {
+		return in.paths.BaseDir
+	}
+	return "/etc/vps-hub"
+}
+
+func (in *Installer) checkFileExists(path string) bool {
+	if in.fileExistsFn != nil {
+		return in.fileExistsFn(path)
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func (in *Installer) phpBinaryPath() string {
+	if in.phpBinPath != "" {
+		return in.phpBinPath
+	}
+	return "/usr/local/bin/php-fpm8.3"
+}
+
+func (in *Installer) phpRuntimeDir() string {
+	if in.phpRunDir != "" {
+		return in.phpRunDir
+	}
+	return "/run/php"
+}
+
+func (in *Installer) swapsFilePath() string {
+	if in.procSwapsPath != "" {
+		return in.procSwapsPath
+	}
+	return "/proc/swaps"
+}
+
 // CreateSwap2GB creates and activates a 2 GB swapfile and persists it to /etc/fstab.
 func (in *Installer) CreateSwap2GB(ctx context.Context) error {
+	info := sys.CollectHostInfo(ctx)
+	totalMem := info.TotalRAMMB + info.TotalSwapMB
+	if totalMem >= 2048 {
+		in.emit("system", fmt.Sprintf("当前物理内存 + Swap 已达 %d MB（>= 2048 MB），跳过创建", totalMem))
+		return nil
+	}
+
 	swapPath := in.paths.SwapFilePath
 	if swapPath == "" {
 		swapPath = "/swapfile"
 	}
-	if swaps, err := os.ReadFile("/proc/swaps"); err == nil && strings.Contains(string(swaps), swapPath) {
-		in.emit("system", "Swap 文件已激活，跳过创建")
-		return nil
+	swapsBytes, _ := os.ReadFile(in.swapsFilePath())
+	swapsText := string(swapsBytes)
+	if strings.Contains(swapsText, swapPath) {
+		if swapPath == "/swapfile" {
+			swapPath = "/swapfile-vpshub"
+			in.emit("system", fmt.Sprintf("检测到 /swapfile 已激活但总内存仍仅 %d MB（< 2048 MB），自动切换目标路径为 %s 创建 2 GB 补充 Swap", totalMem, swapPath))
+		}
+		if strings.Contains(swapsText, swapPath) {
+			return fmt.Errorf("Swap 文件 %s 已在 /proc/swaps 中激活，但总内存仍不足 2048 MB（当前 %d MB）", swapPath, totalMem)
+		}
 	}
 
 	in.emit("system", "正在分配 2 GB Swap 空间: "+swapPath)
@@ -150,7 +204,10 @@ func (in *Installer) CreateSwap2GB(ctx context.Context) error {
 			_ = f.Close()
 		}
 	}
-	in.emit("system", "2 GB Swap 创建并挂载成功")
+
+	after := sys.CollectHostInfo(ctx)
+	in.emit("system", fmt.Sprintf("2 GB Swap 创建并挂载成功（物理内存 %d MB + Swap %d MB = 共 %d MB）",
+		after.TotalRAMMB, after.TotalSwapMB, after.TotalRAMMB+after.TotalSwapMB))
 	return nil
 }
 
@@ -169,7 +226,9 @@ func (in *Installer) Install(ctx context.Context, slug, mode string) error {
 
 	pre := in.Preflight(ctx, slug)
 	if !pre.OK {
-		return errors.New(strings.Join(pre.Reasons, "；"))
+		reason := strings.Join(pre.Reasons, "；")
+		in.emit(slug, "环境预检未通过: "+reason)
+		return errors.New(reason)
 	}
 
 	_ = setPackageState(in.store, slug, "installing", "", mode)
@@ -184,7 +243,7 @@ func (in *Installer) Install(ctx context.Context, slug, mode string) error {
 		installedVer, err = in.installAria2APT(ctx)
 		usedMethod = "apt"
 	case "php83":
-		installedVer, usedMethod, err = in.installPHP83DualTrack(ctx)
+		installedVer, usedMethod, err = in.installPHP83Static(ctx, mode)
 	case "keepalive":
 		installedVer, err = in.installKeepaliveChromium(ctx)
 		usedMethod = "apt"
@@ -376,77 +435,169 @@ func (in *Installer) deployArchiveOrBinary(ctx context.Context, slug, dlPath, tm
 		}
 		scriptPath := matches[0]
 		_ = os.Chmod(scriptPath, 0755)
-		if _, err := in.runner.Run(ctx, scriptPath, "--install", "--home", "/root/.acme.sh", "--nocron"); err != nil {
+		srcDir := filepath.Dir(scriptPath)
+		installArgs := []string{"--install", "--home", "/root/.acme.sh", "--nocron"}
+		var err error
+		if dr, ok := in.runner.(sys.DirRunner); ok {
+			_, err = dr.RunInDir(ctx, srcDir, "./acme.sh", installArgs...)
+		} else {
+			_, err = in.runner.Run(ctx, scriptPath, installArgs...)
+		}
+		if err != nil {
 			return fmt.Errorf("install acme.sh: %w", err)
+		}
+		if !in.checkFileExists("/root/.acme.sh/acme.sh") {
+			return errors.New("acme.sh 安装命令执行完成，但未检测到 /root/.acme.sh/acme.sh")
 		}
 	}
 	return nil
 }
 
-func (in *Installer) installPHP83DualTrack(ctx context.Context) (string, string, error) {
+func (in *Installer) installPHP83Static(ctx context.Context, _ string) (string, string, error) {
 	override, _ := GetRegistryOverride(in.store, "php83")
+	mirror, _ := in.store.GetSettingOrDefault(config.SettingGitHubMirror, "")
+	arch := hostGOARCH()
+
+	var tarURL, expectedSHA, usedMethod string
 	if override.StaticTarURL != "" {
 		in.emit("php83", "使用自定义静态 PHP 8.3 FPM 包...")
-		tmpDir, err := os.MkdirTemp("", "vpshub-php83-*")
-		if err != nil {
-			return "", "custom_static", err
-		}
-		defer os.RemoveAll(tmpDir)
-		dlPath := filepath.Join(tmpDir, "php83-fpm.tar.gz")
-		if _, err := DownloadAndVerifyFile(ctx, in.client, override.StaticTarURL, dlPath, override.StaticSHA256, ""); err != nil {
-			return "", "custom_static", err
-		}
-		if err := ExtractTarGzBinary(dlPath, "php-fpm", "/usr/sbin/php-fpm8.3"); err != nil {
-			return "", "custom_static", err
-		}
-		_ = os.MkdirAll("/run/php", 0755)
-		sd := sys.NewSystemdManager(in.runner)
-		if err := sd.WriteUnitFile(ctx, filepath.Join(in.paths.SystemdDir, "php8.3-fpm.service"), phpStaticUnitTemplate()); err != nil {
-			return "", "custom_static", err
-		}
-		_ = sd.Enable(ctx, "php8.3-fpm")
-		_ = sd.Start(ctx, "php8.3-fpm")
-		return detectBinaryVersion(ctx, "php83", "/usr/sbin/php-fpm8.3"), "custom_static", nil
-	}
-
-	osID, codename := readOSReleaseIDAndCodename()
-	in.emit("php83", fmt.Sprintf("回退 APT 源安装 PHP 8.3 FPM (OS=%s %s)...", osID, codename))
-
-	if _, err := in.runner.Run(ctx, "apt-get", "update", "-qq"); err != nil {
-		return "", "apt", err
-	}
-	if osID == "ubuntu" {
-		_, _ = in.runner.Run(ctx, "apt-get", "install", "-y", "-qq", "software-properties-common")
-		if _, err := in.runner.Run(ctx, "add-apt-repository", "-y", "ppa:ondrej/php"); err != nil {
-			return "", "apt", fmt.Errorf("add ppa:ondrej/php: %w", err)
-		}
+		tarURL = override.StaticTarURL
+		expectedSHA = override.StaticSHA256
+		usedMethod = "custom_static"
 	} else {
-		_, _ = in.runner.Run(ctx, "apt-get", "install", "-y", "-qq", "ca-certificates", "curl", "apt-transport-https", "lsb-release")
-		if err := in.setupDebianSuryPHPRepo(ctx, codename); err != nil {
-			return "", "apt", err
+		in.emit("php83", fmt.Sprintf("从仓库快照 %s/%s 拉取静态 PHP 8.3 FPM...", config.DefaultSnapshotRepo, config.DefaultSnapshotTag))
+		manifest, mErr := FetchSnapshotManifest(ctx, in.client, mirror)
+		if mErr != nil {
+			return "", "snapshot", fmt.Errorf("获取仓库快照清单失败（%v），请先在 GitHub Actions 运行一次 Sync Dependency Snapshot 以打包 PHP 8.3 静态二进制（本面板已彻底禁用 APT 安装 PHP）", mErr)
 		}
+		resolved, rErr := ResolveFromSnapshot(manifest, "php83", arch, mirror)
+		if rErr != nil {
+			return "", "snapshot", fmt.Errorf("仓库快照中尚未同步 php83（%v），请先在 GitHub Actions 运行一次 Sync Dependency Snapshot", rErr)
+		}
+		tarURL = resolved.URL
+		expectedSHA = resolved.ExpectedSHA256
+		usedMethod = "snapshot"
 	}
-	if _, err := in.runner.Run(ctx, "apt-get", "update", "-qq"); err != nil {
-		return "", "apt", err
+
+	tmpDir, err := os.MkdirTemp("", "vpshub-php83-*")
+	if err != nil {
+		return "", usedMethod, err
 	}
-	if _, err := in.runner.Run(ctx, "apt-get", "install", "-y", "php8.3-fpm", "php8.3-cli", "php8.3-sqlite3", "php8.3-curl", "php8.3-mbstring", "php8.3-xml", "php8.3-zip"); err != nil {
-		return "", "apt", err
+	defer os.RemoveAll(tmpDir)
+
+	dlPath := filepath.Join(tmpDir, "php83-fpm.tar.gz")
+	in.emit("php83", "正在下载静态 PHP 8.3 FPM 包...")
+	gotSHA, err := DownloadAndVerifyFile(ctx, in.client, tarURL, dlPath, expectedSHA, "")
+	if err != nil {
+		return "", usedMethod, err
 	}
+	if gotSHA != "" {
+		in.emit("php83", fmt.Sprintf("SHA-256 校验通过: %s", gotSHA))
+	}
+
 	sd := sys.NewSystemdManager(in.runner)
+	_ = sd.Stop(ctx, "php8.3-fpm")
+
+	binPath := in.phpBinaryPath()
+	if err := ExtractTarGzBinary(dlPath, "php-fpm", binPath); err != nil {
+		return "", usedMethod, err
+	}
+	_ = os.Chmod(binPath, 0755)
+
+	phpDir := filepath.Join(in.baseDir(), "php")
+	if err := os.MkdirAll(phpDir, 0755); err != nil {
+		return "", usedMethod, fmt.Errorf("create php config dir: %w", err)
+	}
+	if err := os.MkdirAll(in.phpRuntimeDir(), 0755); err != nil {
+		return "", usedMethod, fmt.Errorf("create php runtime dir: %w", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(phpDir, "php.ini"), []byte(buildPHPIni()), 0644); err != nil {
+		return "", usedMethod, fmt.Errorf("write php.ini: %w", err)
+	}
+	fpmUser, fpmGroup := detectPHPFPMUserGroup("/etc/passwd", "/etc/group")
+	if err := os.WriteFile(filepath.Join(phpDir, "php-fpm.conf"), []byte(buildPHPFPMConf(fpmUser, fpmGroup)), 0644); err != nil {
+		return "", usedMethod, fmt.Errorf("write php-fpm.conf: %w", err)
+	}
+
+	if err := sd.WriteUnitFile(ctx, filepath.Join(in.paths.SystemdDir, "php8.3-fpm.service"), phpStaticUnitTemplate()); err != nil {
+		return "", usedMethod, err
+	}
 	_ = sd.Enable(ctx, "php8.3-fpm")
-	_ = sd.Start(ctx, "php8.3-fpm")
-	return detectBinaryVersion(ctx, "php83", "/usr/sbin/php-fpm8.3"), "apt", nil
+	if err := sd.Restart(ctx, "php8.3-fpm"); err != nil {
+		return "", usedMethod, fmt.Errorf("restart php8.3-fpm: %w", err)
+	}
+	return detectBinaryVersion(ctx, "php83", binPath), usedMethod, nil
 }
 
-func (in *Installer) setupDebianSuryPHPRepo(ctx context.Context, codename string) error {
-	if codename == "" {
-		codename = "bookworm"
+func buildPHPIni() string {
+	return `[PHP]
+memory_limit = 128M
+upload_max_filesize = 64M
+post_max_size = 64M
+max_execution_time = 60
+cgi.fix_pathinfo = 0
+date.timezone = UTC
+
+[opcache]
+opcache.enable = 1
+opcache.memory_consumption = 64
+`
+}
+
+func buildPHPFPMConf(user, group string) string {
+	if user == "" {
+		user = "nobody"
 	}
-	if _, err := DownloadAndVerifyFile(ctx, in.client, "https://packages.sury.org/php/apt.gpg", "/usr/share/keyrings/deb.sury.org-php.gpg", "", ""); err != nil {
-		return fmt.Errorf("fetch sury gpg key: %w", err)
+	if group == "" {
+		group = "nobody"
 	}
-	listLine := fmt.Sprintf("deb [signed-by=/usr/share/keyrings/deb.sury.org-php.gpg] https://packages.sury.org/php/ %s main\n", codename)
-	return os.WriteFile("/etc/apt/sources.list.d/php.list", []byte(listLine), 0644)
+	return fmt.Sprintf(`[global]
+pid = /run/vps-hub/php8.3-fpm.pid
+error_log = /var/log/vps-hub-php8.3-fpm.log
+daemonize = no
+
+[www]
+user = %s
+group = %s
+listen = /run/php/php8.3-fpm.sock
+listen.mode = 0666
+pm = ondemand
+pm.max_children = 8
+pm.process_idle_timeout = 30s
+pm.max_requests = 500
+clear_env = no
+`, user, group)
+}
+
+func detectPHPFPMUserGroup(passwdPath, groupPath string) (string, string) {
+	users := parseSystemNames(passwdPath)
+	groups := parseSystemNames(groupPath)
+	if users["www-data"] && groups["www-data"] {
+		return "www-data", "www-data"
+	}
+	if groups["nogroup"] {
+		return "nobody", "nogroup"
+	}
+	return "nobody", "nobody"
+}
+
+func parseSystemNames(path string) map[string]bool {
+	out := make(map[string]bool)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(line, ':'); idx > 0 {
+			out[line[:idx]] = true
+		}
+	}
+	return out
 }
 
 func (in *Installer) installAria2APT(ctx context.Context) (string, error) {
@@ -581,8 +732,9 @@ func (in *Installer) Uninstall(ctx context.Context, slug string) error {
 	case "acme":
 		_ = os.RemoveAll("/root/.acme.sh")
 	case "php83":
-		_, _ = in.runner.Run(ctx, "apt-get", "remove", "-y", "php8.3-fpm", "php8.3-cli")
-		_ = os.Remove("/usr/sbin/php-fpm8.3")
+		_ = os.Remove(in.phpBinaryPath())
+		_ = os.Remove(filepath.Join(in.paths.SystemdDir, "php8.3-fpm.service"))
+		_ = os.RemoveAll(filepath.Join(in.baseDir(), "php"))
 	case "aria2":
 		_, _ = in.runner.Run(ctx, "apt-get", "remove", "-y", "aria2")
 		_ = os.Remove(filepath.Join(in.paths.SystemdDir, "aria2.service"))
@@ -874,10 +1026,11 @@ After=network.target
 
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User=root
+RuntimeDirectory=php vps-hub
+RuntimeDirectoryMode=0755
 OOMScoreAdjust=-500
-ExecStart=/usr/sbin/php-fpm8.3 --nodaemonize
+ExecStart=/usr/local/bin/php-fpm8.3 -F -y /etc/vps-hub/php/php-fpm.conf -c /etc/vps-hub/php/php.ini
 Restart=on-failure
 RestartSec=3s
 

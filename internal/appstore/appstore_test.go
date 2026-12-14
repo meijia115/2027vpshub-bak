@@ -1,6 +1,9 @@
 package appstore
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,6 +32,27 @@ type fakeRunner struct {
 
 func (f *fakeRunner) Run(_ context.Context, bin string, args ...string) (sys.CommandResult, error) {
 	f.cmds = append(f.cmds, recordedCmd{bin: bin, args: append([]string(nil), args...)})
+	return sys.CommandResult{}, nil
+}
+
+type recordedDirCmd struct {
+	dir  string
+	bin  string
+	args []string
+}
+
+type fakeDirRunner struct {
+	cmds    []recordedCmd
+	dirCmds []recordedDirCmd
+}
+
+func (f *fakeDirRunner) Run(_ context.Context, bin string, args ...string) (sys.CommandResult, error) {
+	f.cmds = append(f.cmds, recordedCmd{bin: bin, args: append([]string(nil), args...)})
+	return sys.CommandResult{}, nil
+}
+
+func (f *fakeDirRunner) RunInDir(_ context.Context, dir, bin string, args ...string) (sys.CommandResult, error) {
+	f.dirCmds = append(f.dirCmds, recordedDirCmd{dir: dir, bin: bin, args: append([]string(nil), args...)})
 	return sys.CommandResult{}, nil
 }
 
@@ -86,6 +110,17 @@ func TestDepsManifestParsingAndSnapshotResolution(t *testing.T) {
 				"assets": {
 					"noarch": {"filename": "acme.sh-3.1.0.tar.gz", "sha256": "cccc"}
 				}
+			},
+			{
+				"slug": "php83",
+				"repo": "meijia115/2027vpshub",
+				"version": "8.3.14",
+				"policy": "pinned",
+				"synced_at": "2026-12-14T10:00:00Z",
+				"assets": {
+					"amd64": {"filename": "php-8.3.14-fpm-linux-x86_64.tar.gz", "sha256": "dddd"},
+					"arm64": {"filename": "php-8.3.14-fpm-linux-aarch64.tar.gz", "sha256": "eeee"}
+				}
 			}
 		]
 	}`
@@ -109,6 +144,22 @@ func TestDepsManifestParsingAndSnapshotResolution(t *testing.T) {
 	}
 	if dlAcme.Filename != "acme.sh-3.1.0.tar.gz" || dlAcme.ExpectedSHA256 != "cccc" {
 		t.Fatalf("unexpected acme resolved download: %+v", dlAcme)
+	}
+
+	dlPHPAMD, err := ResolveFromSnapshot(&manifest, "php83", "amd64", "")
+	if err != nil {
+		t.Fatalf("ResolveFromSnapshot php83 amd64: %v", err)
+	}
+	if dlPHPAMD.Filename != "php-8.3.14-fpm-linux-x86_64.tar.gz" || dlPHPAMD.ExpectedSHA256 != "dddd" {
+		t.Fatalf("unexpected php83 amd64 resolved download: %+v", dlPHPAMD)
+	}
+
+	dlPHPARM, err := ResolveFromSnapshot(&manifest, "php83", "arm64", "https://ghfast.top/")
+	if err != nil {
+		t.Fatalf("ResolveFromSnapshot php83 arm64: %v", err)
+	}
+	if dlPHPARM.Filename != "php-8.3.14-fpm-linux-aarch64.tar.gz" || dlPHPARM.ExpectedSHA256 != "eeee" || !strings.HasPrefix(dlPHPARM.URL, "https://ghfast.top/https://github.com/") {
+		t.Fatalf("unexpected php83 arm64 resolved download: %+v", dlPHPARM)
 	}
 }
 
@@ -261,10 +312,15 @@ func TestUninstallGuardrailsAndPolicy(t *testing.T) {
 		t.Fatalf("expected PHP site guardrail error, got: %v", err)
 	}
 
-	// Removing PHP site unblocks uninstall
+	// Removing PHP site unblocks uninstall (and never invokes apt-get)
 	_, _ = store.DB().Exec(`DELETE FROM sites WHERE domain = 'blog.example.com'`)
 	if err := inst.Uninstall(context.Background(), "php83"); err != nil {
 		t.Fatalf("expected php83 uninstall to succeed after removing site, got: %v", err)
+	}
+	for _, cmd := range runner.cmds {
+		if cmd.bin == "apt-get" {
+			t.Fatalf("php83 uninstall must never invoke apt-get, got: %+v", cmd)
+		}
 	}
 
 	// Kernel >= 5.8 parser check
@@ -273,5 +329,171 @@ func TestUninstallGuardrailsAndPolicy(t *testing.T) {
 	}
 	if kernelAtLeast("5.4.0-100-generic", 5, 8) {
 		t.Fatal("expected 5.4 kernel to fail >= 5.8 check")
+	}
+}
+
+func buildTestTarGzBytes(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0755,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestACMEInstallUsesDirRunnerAndHomeArg(t *testing.T) {
+	store, paths := newTestStore(t)
+	tmpDir := t.TempDir()
+	tgzPath := filepath.Join(tmpDir, "acme.sh-3.1.0.tar.gz")
+	tgzBytes := buildTestTarGzBytes(t, map[string][]byte{
+		"acme.sh-3.1.0/acme.sh": []byte("#!/bin/sh\necho acme\n"),
+	})
+	if err := os.WriteFile(tgzPath, tgzBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dr := &fakeDirRunner{}
+	inst := NewInstaller(paths, store, dr, nil)
+	inst.fileExistsFn = func(p string) bool {
+		return p == "/root/.acme.sh/acme.sh"
+	}
+
+	if err := inst.deployArchiveOrBinary(context.Background(), "acme", tgzPath, tmpDir); err != nil {
+		t.Fatalf("deployArchiveOrBinary acme failed: %v", err)
+	}
+	if len(dr.dirCmds) != 1 {
+		t.Fatalf("expected 1 RunInDir call, got %d", len(dr.dirCmds))
+	}
+	call := dr.dirCmds[0]
+	wantDir := filepath.Join(tmpDir, "acme-src", "acme.sh-3.1.0")
+	if call.dir != wantDir {
+		t.Fatalf("expected RunInDir dir=%q, got %q", wantDir, call.dir)
+	}
+	if call.bin != "./acme.sh" {
+		t.Fatalf("expected bin=./acme.sh, got %q", call.bin)
+	}
+	joined := strings.Join(call.args, " ")
+	if !strings.Contains(joined, "--install") || !strings.Contains(joined, "--home /root/.acme.sh") || !strings.Contains(joined, "--nocron") {
+		t.Fatalf("expected --install --home /root/.acme.sh --nocron, got %v", call.args)
+	}
+
+	// Missing /root/.acme.sh/acme.sh after install must fail explicitly
+	inst.fileExistsFn = func(string) bool { return false }
+	if err := inst.deployArchiveOrBinary(context.Background(), "acme", tgzPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "/root/.acme.sh/acme.sh") {
+		t.Fatalf("expected missing /root/.acme.sh/acme.sh error, got: %v", err)
+	}
+}
+
+func TestPHP83StaticInstallConfAndUninstallNoAPT(t *testing.T) {
+	store, paths := newTestStore(t)
+	if err := SeedCatalog(store); err != nil {
+		t.Fatal(err)
+	}
+
+	tgzBytes := buildTestTarGzBytes(t, map[string][]byte{
+		"bin/php-fpm": []byte("fake-static-php-fpm-binary"),
+	})
+	sum := sha256.Sum256(tgzBytes)
+	hexSum := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(tgzBytes)
+	}))
+	defer srv.Close()
+
+	if err := UpdateRegistryOverride(store, "php83", CustomRegistryOverride{
+		StaticTarURL: srv.URL + "/php83.tar.gz",
+		StaticSHA256: hexSum,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{}
+	inst := NewInstaller(paths, store, runner, nil)
+	inst.phpBinPath = filepath.Join(paths.BaseDir, "bin", "php-fpm8.3")
+	inst.phpRunDir = filepath.Join(paths.BaseDir, "run-php")
+
+	if err := inst.Install(context.Background(), "php83", "auto"); err != nil {
+		t.Fatalf("Install php83 static failed: %v", err)
+	}
+
+	fpmConfBytes, err := os.ReadFile(filepath.Join(paths.BaseDir, "php", "php-fpm.conf"))
+	if err != nil {
+		t.Fatalf("read php-fpm.conf: %v", err)
+	}
+	fpmConf := string(fpmConfBytes)
+	for _, want := range []string{
+		"pid = /run/vps-hub/php8.3-fpm.pid",
+		"daemonize = no",
+		"listen = /run/php/php8.3-fpm.sock",
+		"pm = ondemand",
+		"pm.max_children = 8",
+	} {
+		if !strings.Contains(fpmConf, want) {
+			t.Fatalf("php-fpm.conf missing %q:\n%s", want, fpmConf)
+		}
+	}
+
+	phpIniBytes, err := os.ReadFile(filepath.Join(paths.BaseDir, "php", "php.ini"))
+	if err != nil {
+		t.Fatalf("read php.ini: %v", err)
+	}
+	if !strings.Contains(string(phpIniBytes), "memory_limit = 128M") || !strings.Contains(string(phpIniBytes), "opcache.enable = 1") {
+		t.Fatalf("unexpected php.ini:\n%s", string(phpIniBytes))
+	}
+
+	unitBytes, err := os.ReadFile(filepath.Join(paths.SystemdDir, "php8.3-fpm.service"))
+	if err != nil {
+		t.Fatalf("read php8.3-fpm.service: %v", err)
+	}
+	if !strings.Contains(string(unitBytes), "RuntimeDirectory=php vps-hub") || !strings.Contains(string(unitBytes), "/usr/local/bin/php-fpm8.3 -F -y /etc/vps-hub/php/php-fpm.conf -c /etc/vps-hub/php/php.ini") {
+		t.Fatalf("unexpected php8.3-fpm.service:\n%s", string(unitBytes))
+	}
+
+	if err := inst.Uninstall(context.Background(), "php83"); err != nil {
+		t.Fatalf("Uninstall php83 failed: %v", err)
+	}
+	for _, cmd := range runner.cmds {
+		if cmd.bin == "apt-get" {
+			t.Fatalf("php83 install/uninstall must never invoke apt-get, got: %+v", cmd)
+		}
+	}
+
+	// Verify user/group fallback logic
+	tmpSys := t.TempDir()
+	p1 := filepath.Join(tmpSys, "passwd1")
+	g1 := filepath.Join(tmpSys, "group1")
+	_ = os.WriteFile(p1, []byte("root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n"), 0644)
+	_ = os.WriteFile(g1, []byte("root:x:0:\nwww-data:x:33:\n"), 0644)
+	if u, g := detectPHPFPMUserGroup(p1, g1); u != "www-data" || g != "www-data" {
+		t.Fatalf("expected www-data/www-data, got %s/%s", u, g)
+	}
+
+	g2 := filepath.Join(tmpSys, "group2")
+	_ = os.WriteFile(g2, []byte("root:x:0:\nnogroup:x:65534:\n"), 0644)
+	if u, g := detectPHPFPMUserGroup(filepath.Join(tmpSys, "missing"), g2); u != "nobody" || g != "nogroup" {
+		t.Fatalf("expected nobody/nogroup, got %s/%s", u, g)
+	}
+
+	if u, g := detectPHPFPMUserGroup(filepath.Join(tmpSys, "missing"), filepath.Join(tmpSys, "missing")); u != "nobody" || g != "nobody" {
+		t.Fatalf("expected nobody/nobody fallback, got %s/%s", u, g)
 	}
 }

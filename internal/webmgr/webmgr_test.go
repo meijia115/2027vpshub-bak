@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -142,7 +143,7 @@ func TestSiteCRUDAndXrayReferenceGuardrail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSite failed: %v", err)
 	}
-	if len(runner.calls) < 2 || runner.calls[0].bin != "caddy" || runner.calls[1].bin != "systemctl" {
+	if len(runner.calls) < 2 || (runner.calls[0].bin != "caddy" && runner.calls[0].bin != "/usr/local/bin/caddy") || runner.calls[1].bin != "systemctl" {
 		t.Fatalf("expected atomic caddy validate + systemctl reload, got %+v", runner.calls)
 	}
 
@@ -242,5 +243,19 @@ func TestRunACMESecretEnvNotInArgs(t *testing.T) {
 		if strings.Contains(arg, "secret-token-xyz") {
 			t.Fatalf("secret leaked into CLI args: %s", arg)
 		}
+	}
+	joinedArgs := strings.Join(runner.calls[0].args, " ")
+	if !strings.Contains(joinedArgs, "--home /root/.acme.sh") {
+		t.Fatalf("expected --home /root/.acme.sh in acme args, got: %v", runner.calls[0].args)
+	}
+}
+
+func TestFormatACMEErrorDetailMergesStdoutAndStderr(t *testing.T) {
+	detail := formatACMEErrorDetail(sys.CommandResult{
+		Stdout: "Domain verify error: DNS NXDOMAIN",
+		Stderr: "acme.sh exited 1",
+	}, errors.New("exit 1"))
+	if !strings.Contains(detail, "Domain verify error: DNS NXDOMAIN") || !strings.Contains(detail, "acme.sh exited 1") {
+		t.Fatalf("expected merged stdout & stderr, got: %q", detail)
 	}
 }

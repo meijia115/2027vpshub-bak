@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq curl jq coreutils >/dev/null
 
-      - name: Fetch, verify, and manifest 8 upstream software packages
+      - name: Fetch, verify, and manifest 9 upstream software packages
         run: |
           set -euo pipefail
           mkdir -p snapshots
@@ -263,6 +263,96 @@ jobs:
               }]')
           }
 
+          sync_php83_static() {
+            local slug="php83"
+            local repo="meijia115/2027vpshub"
+            local api_amd64="https://staticphp.sh/fetch.php?combination=bulk&version=8.3&os=linux&arch=x86_64&sapi=fpm&format=json"
+            local api_arm64="https://staticphp.sh/fetch.php?combination=bulk&version=8.3&os=linux&arch=aarch64&sapi=fpm&format=json"
+
+            local json_amd64 json_arm64
+            json_amd64=$(curl -fsSL "$api_amd64")
+            json_arm64=$(curl -fsSL "$api_arm64")
+
+            local ver_amd64 file_amd64 url_amd64 exp_sha_amd64
+            ver_amd64=$(printf '%s' "$json_amd64" | jq -r '.version // empty')
+            file_amd64=$(printf '%s' "$json_amd64" | jq -r '.file // empty')
+            url_amd64=$(printf '%s' "$json_amd64" | jq -r '.url // empty')
+            exp_sha_amd64=$(printf '%s' "$json_amd64" | jq -r '.sha256 // empty' | tr '[:upper:]' '[:lower:]')
+
+            local ver_arm64 file_arm64 url_arm64 exp_sha_arm64
+            ver_arm64=$(printf '%s' "$json_arm64" | jq -r '.version // empty')
+            file_arm64=$(printf '%s' "$json_arm64" | jq -r '.file // empty')
+            url_arm64=$(printf '%s' "$json_arm64" | jq -r '.url // empty')
+            exp_sha_arm64=$(printf '%s' "$json_arm64" | jq -r '.sha256 // empty' | tr '[:upper:]' '[:lower:]')
+
+            if [[ -z "$ver_amd64" || -z "$file_amd64" || -z "$url_amd64" || -z "$exp_sha_amd64" ]]; then
+              echo "ERROR: invalid staticphp.sh amd64 JSON response: $json_amd64" >&2
+              exit 1
+            fi
+            if [[ -z "$ver_arm64" || -z "$file_arm64" || -z "$url_arm64" || -z "$exp_sha_arm64" ]]; then
+              echo "ERROR: invalid staticphp.sh arm64 JSON response: $json_arm64" >&2
+              exit 1
+            fi
+
+            local php_ver="$ver_amd64"
+            echo "=== Syncing $slug ($repo @ $php_ver, staticphp.sh FPM bulk) ==="
+
+            curl -fsSL "$url_amd64" -o "snapshots/${file_amd64}"
+            local amd64_size amd64_sha
+            amd64_size=$(stat -c%s "snapshots/${file_amd64}")
+            if (( amd64_size < 1048576 )); then
+              echo "ERROR: ${file_amd64} size (${amd64_size} bytes) is < 1 MB; likely not a binary package" >&2
+              exit 1
+            fi
+            amd64_sha=$(sha256sum "snapshots/${file_amd64}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+            if [[ "$amd64_sha" != "$exp_sha_amd64" ]]; then
+              echo "ERROR: ${file_amd64} sha256 mismatch (expected $exp_sha_amd64, got $amd64_sha)" >&2
+              exit 1
+            fi
+            if ! tar -tzf "snapshots/${file_amd64}" | grep -Eq '(^|/)php-fpm$'; then
+              echo "ERROR: ${file_amd64} does not contain php-fpm binary" >&2
+              exit 1
+            fi
+
+            curl -fsSL "$url_arm64" -o "snapshots/${file_arm64}"
+            local arm64_size arm64_sha
+            arm64_size=$(stat -c%s "snapshots/${file_arm64}")
+            if (( arm64_size < 1048576 )); then
+              echo "ERROR: ${file_arm64} size (${arm64_size} bytes) is < 1 MB; likely not a binary package" >&2
+              exit 1
+            fi
+            arm64_sha=$(sha256sum "snapshots/${file_arm64}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+            if [[ "$arm64_sha" != "$exp_sha_arm64" ]]; then
+              echo "ERROR: ${file_arm64} sha256 mismatch (expected $exp_sha_arm64, got $arm64_sha)" >&2
+              exit 1
+            fi
+            if ! tar -tzf "snapshots/${file_arm64}" | grep -Eq '(^|/)php-fpm$'; then
+              echo "ERROR: ${file_arm64} does not contain php-fpm binary" >&2
+              exit 1
+            fi
+
+            MANIFEST_ITEMS=$(printf '%s' "$MANIFEST_ITEMS" | jq -c \
+              --arg slug "$slug" \
+              --arg repo "$repo" \
+              --arg ver "$php_ver" \
+              --arg a64n "$file_amd64" \
+              --arg a64s "$amd64_sha" \
+              --arg r64n "$file_arm64" \
+              --arg r64s "$arm64_sha" \
+              --arg ts "$SYNC_TIME" \
+              '. + [{
+                slug: $slug,
+                repo: $repo,
+                version: $ver,
+                policy: "pinned",
+                synced_at: $ts,
+                assets: {
+                  amd64: { filename: $a64n, sha256: $a64s },
+                  arm64: { filename: $r64n, sha256: $r64s }
+                }
+              }]')
+          }
+
           # 6 unpinned (latest) packages
           sync_dual_arch_package "xray" "XTLS/Xray-core" ""
           sync_dual_arch_package "caddy" "caddyserver/caddy" ""
@@ -271,9 +361,10 @@ jobs:
           sync_dual_arch_package "openlist" "OpenListTeam/OpenList" ""
           sync_acme_tarball
 
-          # 2 pinned packages (teldrive pinned to 2.0.17; rclone freezes tgdrive/rclone latest paired release)
+          # 3 pinned packages (teldrive pinned to 2.0.17; rclone freezes tgdrive/rclone latest paired release; php83 static FPM)
           sync_dual_arch_package "teldrive" "tgdrive/teldrive" "2.0.17" "pinned"
           sync_dual_arch_package "rclone" "tgdrive/rclone" "" "pinned"
+          sync_php83_static
 
           # Generate unified deps-manifest.json and clean SHA256SUMS (no snapshots/ prefix)
           jq -n --arg tag "$SNAPSHOT_TAG" --arg ts "$SYNC_TIME" --argjson pkgs "$MANIFEST_ITEMS" '{

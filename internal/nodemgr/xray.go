@@ -388,7 +388,6 @@ func RenderXrayConfigJSON(cfg XrayConfigView, privKey, mldsaSeed, vlessDecryptio
 			"inbounds": []map[string]any{
 				{
 					"tag":      "coldstart-443",
-					"listen":   "0.0.0.0",
 					"port":     cfg.ListenPort,
 					"protocol": "dokodemo-door",
 					"settings": map[string]any{
@@ -496,7 +495,6 @@ func RenderXrayConfigJSON(cfg XrayConfigView, privKey, mldsaSeed, vlessDecryptio
 
 	inbound := map[string]any{
 		"tag":      "vless-reality",
-		"listen":   "0.0.0.0",
 		"port":     cfg.ListenPort,
 		"protocol": "vless",
 		"settings": map[string]any{

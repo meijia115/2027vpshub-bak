@@ -389,7 +389,7 @@ func normalizeAndValidateSiteInput(store *db.Store, in SiteInput, allowPanel boo
 }
 
 func isPHP83Available(store *db.Store) bool {
-	if sys.CommandExists("/usr/sbin/php-fpm8.3") || sys.CommandExists("php-fpm8.3") {
+	if sys.CommandExists("/usr/local/bin/php-fpm8.3") || sys.CommandExists("/usr/sbin/php-fpm8.3") || sys.CommandExists("php-fpm8.3") {
 		return true
 	}
 	var status string

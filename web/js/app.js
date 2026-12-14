@@ -78,9 +78,25 @@
       document.getElementById("ov-ip").textContent = (h.public_ipv4 || "-") + (h.public_ipv6 ? " / " + h.public_ipv6 : "");
 
       var svcs = (ov.services || []).map(function (s) {
-        var active = s.active_state === "active";
-        var cls = active ? "pill-green" : (s.installed ? "pill-red" : "pill-gray");
-        var label = active ? "运行中" : (s.installed ? s.active_state : "未安装");
+        var state = (s.active_state || "").toLowerCase();
+        var sub = (s.sub_state || "").toLowerCase();
+        var cls = "pill-gray";
+        var label = "未安装";
+        if (state === "active") {
+          cls = "pill-green";
+          label = "运行中";
+        } else if (s.installed) {
+          if (state === "failed" || sub === "failed") {
+            cls = "pill-red";
+            label = "启动失败";
+          } else if (state === "inactive" || sub === "dead") {
+            cls = "pill-blue";
+            label = "已安装(未启动)";
+          } else {
+            cls = "pill-gray";
+            label = s.active_state || "已安装";
+          }
+        }
         return '<span class="pill ' + cls + '">' + api.esc(s.name) + ': ' + api.esc(label) + '</span>';
       }).join("");
       document.getElementById("ov-services").innerHTML = svcs;
@@ -105,6 +121,7 @@
         } catch (_) {}
       });
       eventSource.addEventListener("appstore_done", function (ev) {
+        loadOverview();
         try {
           window.dispatchEvent(new CustomEvent("vpshub:appstore_done", { detail: JSON.parse(ev.data) }));
         } catch (_) {}
@@ -256,5 +273,6 @@
     showAuthView();
   }
 
+  global.VpsApp = { refreshOverview: loadOverview };
   document.addEventListener("DOMContentLoaded", bootstrap);
 })(window);

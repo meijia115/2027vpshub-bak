@@ -190,18 +190,26 @@ func SyncCaddyfile(ctx context.Context, paths config.Paths, store *db.Store, run
 		_ = os.Remove(filepath.Join(paths.CaddySitesDir, s.Domain+".caddy"))
 	}
 
+	caddyBin := resolveCaddyBinary()
 	rendered := RenderCaddyfile(paths, state, sites, certs)
 	err = sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
 		TargetPath: paths.CaddyfilePath,
 		Content:    []byte(rendered),
 		Mode:       0644,
 		ValidateCmd: func(tmpPath string) (string, []string) {
-			return "caddy", []string{"validate", "--config", tmpPath, "--adapter", "caddyfile"}
+			return caddyBin, []string{"validate", "--config", tmpPath, "--adapter", "caddyfile"}
 		},
 		ReloadService: "caddy",
 		ReloadAction:  "reload",
 	})
 	return state, err
+}
+
+func resolveCaddyBinary() string {
+	if fileExists("/usr/local/bin/caddy") {
+		return "/usr/local/bin/caddy"
+	}
+	return "caddy"
 }
 
 func loadAvailableCertPairs(store *db.Store) (map[string]CertPair, error) {

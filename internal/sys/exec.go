@@ -34,26 +34,40 @@ type StdinRunner interface {
 	RunWithStdin(ctx context.Context, stdin string, bin string, args ...string) (CommandResult, error)
 }
 
+// DirRunner optionally extends Runner for commands requiring a specific working directory.
+type DirRunner interface {
+	Runner
+	RunInDir(ctx context.Context, dir, bin string, args ...string) (CommandResult, error)
+}
+
 // ExecRunner is the production Runner backed by os/exec.CommandContext.
 type ExecRunner struct{}
 
 // Run executes bin with args directly without invoking a shell.
 func (e ExecRunner) Run(ctx context.Context, bin string, args ...string) (CommandResult, error) {
-	return e.execInternal(ctx, nil, "", bin, args...)
+	return e.execInternal(ctx, nil, "", "", bin, args...)
 }
 
 // RunWithEnv executes bin with args and extraEnv (KEY=VALUE) without invoking a shell.
 func (e ExecRunner) RunWithEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (CommandResult, error) {
-	return e.execInternal(ctx, extraEnv, "", bin, args...)
+	return e.execInternal(ctx, extraEnv, "", "", bin, args...)
 }
 
 // RunWithStdin executes bin with args and supplies stdin directly without invoking a shell.
 func (e ExecRunner) RunWithStdin(ctx context.Context, stdin string, bin string, args ...string) (CommandResult, error) {
-	return e.execInternal(ctx, nil, stdin, bin, args...)
+	return e.execInternal(ctx, nil, stdin, "", bin, args...)
 }
 
-func (ExecRunner) execInternal(ctx context.Context, extraEnv []string, stdin string, bin string, args ...string) (CommandResult, error) {
+// RunInDir executes bin with args inside working directory dir without invoking a shell.
+func (e ExecRunner) RunInDir(ctx context.Context, dir, bin string, args ...string) (CommandResult, error) {
+	return e.execInternal(ctx, nil, "", dir, bin, args...)
+}
+
+func (ExecRunner) execInternal(ctx context.Context, extraEnv []string, stdin, dir, bin string, args ...string) (CommandResult, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}

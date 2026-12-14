@@ -148,9 +148,21 @@
 
       var svcBadge = "";
       if (installed && p.service_status) {
-        var active = p.service_status.active_state === "active";
-        svcBadge = '<span class="pill ' + (active ? "pill-green" : "pill-red") + '">' +
-          api.esc(p.service_name) + ": " + api.esc(active ? "运行中" : p.service_status.active_state) + '</span>';
+        var sState = (p.service_status.active_state || "").toLowerCase();
+        var sSub = (p.service_status.sub_state || "").toLowerCase();
+        var sCls = "pill-gray";
+        var sLabel = p.service_status.active_state || "未知";
+        if (sState === "active") {
+          sCls = "pill-green";
+          sLabel = "运行中";
+        } else if (sState === "failed" || sSub === "failed") {
+          sCls = "pill-red";
+          sLabel = "启动失败";
+        } else if (sState === "inactive" || sSub === "dead") {
+          sCls = "pill-blue";
+          sLabel = "已安装(未启动)";
+        }
+        svcBadge = '<span class="pill ' + sCls + '">' + api.esc(p.service_name) + ": " + api.esc(sLabel) + '</span>';
       }
 
       var upd = updatesMap[p.slug];
@@ -244,6 +256,7 @@
         await api.post("/api/appstore/packages/" + slug + "/service", { action: act });
         api.toast(slug + " 服务操作成功", "success");
         loadPackages(false);
+        if (global.VpsApp && global.VpsApp.refreshOverview) global.VpsApp.refreshOverview();
       } catch (err) {
         api.toast(err.message, "error");
       }
@@ -256,6 +269,7 @@
         await api.post("/api/appstore/packages/" + slug + "/uninstall", {});
         api.toast(slug + " 已卸载", "success");
         loadPackages(false);
+        if (global.VpsApp && global.VpsApp.refreshOverview) global.VpsApp.refreshOverview();
       } catch (err) {
         api.toast(err.message, "error");
       }
@@ -361,6 +375,7 @@
       try {
         await api.post("/api/appstore/swap", {});
         api.toast("2 GB Swap 创建成功，继续安装 " + slug, "success");
+        if (global.VpsApp && global.VpsApp.refreshOverview) global.VpsApp.refreshOverview();
         closeCustomModal();
         await triggerInstall(slug, "auto");
       } catch (err) {
@@ -577,7 +592,7 @@
     var pkg = packagesCache.find(function (p) { return p.slug === slug; }) || {};
     var cur = pkg.custom_registry || {};
     var body = (slug === "php83")
-      ? '<div class="form-group"><label>自定义静态 PHP 8.3 FPM Tarball URL（留空回退官方 Sury/Ondrej APT）</label><input id="reg-tar" type="text" value="' + api.esc(cur.static_tar_url || "") + '"></div>' +
+      ? '<div class="form-group"><label>自定义静态 PHP 8.3 FPM Tarball URL（留空默认从 GitHub 仓库 deps-snapshot-v1 拉取静态包，绝不使用 APT）</label><input id="reg-tar" type="text" value="' + api.esc(cur.static_tar_url || "") + '"></div>' +
         '<div class="form-group"><label>预期 SHA-256（可选）</label><input id="reg-sha" type="text" value="' + api.esc(cur.static_sha256 || "") + '"></div>'
       : '<div class="form-group"><label>自定义快照仓库 (owner/repo，留空使用默认)</label><input id="reg-repo" type="text" value="' + api.esc(cur.custom_repo || "") + '"></div>' +
         '<div class="form-group"><label>锁定 Tag（例如 v2.0.17）</label><input id="reg-tag" type="text" value="' + api.esc(cur.custom_tag || "") + '"></div>';
