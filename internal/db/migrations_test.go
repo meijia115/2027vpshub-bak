@@ -120,3 +120,93 @@ INSERT INTO keepalive_sites (name, login_url, username) VALUES ('legacy-site', '
 	}
 	_ = tx.Commit()
 }
+
+func TestMigrateHysteriaV3IdempotentAndUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	key, err := crypto.LoadOrCreateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "legacy_v2.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2DDL := `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE hysteria_config (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	enabled INTEGER NOT NULL DEFAULT 0,
+	listen_port INTEGER NOT NULL DEFAULT 443,
+	hop_ports TEXT NOT NULL DEFAULT '',
+	cert_domain TEXT NOT NULL DEFAULT '',
+	sni_guard TEXT NOT NULL DEFAULT 'dns-san',
+	auth_mode TEXT NOT NULL DEFAULT 'userpass',
+	password_enc TEXT NOT NULL DEFAULT '',
+	masquerade_json TEXT NOT NULL DEFAULT '{}',
+	obfs_type TEXT NOT NULL DEFAULT 'none',
+	obfs_params_json TEXT NOT NULL DEFAULT '{}',
+	bandwidth_json TEXT NOT NULL DEFAULT '{}',
+	congestion_json TEXT NOT NULL DEFAULT '{}',
+	quic_json TEXT NOT NULL DEFAULT '{}',
+	sniff_json TEXT NOT NULL DEFAULT '{}',
+	direct_mode TEXT NOT NULL DEFAULT 'auto',
+	acl_rules_text TEXT NOT NULL DEFAULT '',
+	speed_test INTEGER NOT NULL DEFAULT 0,
+	traffic_stats_enabled INTEGER NOT NULL DEFAULT 1,
+	udp_idle_timeout TEXT NOT NULL DEFAULT '60s',
+	disable_udp INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO schema_migrations (version, name) VALUES (1, 'initial_schema'), (2, 'keepalive_browse_and_schedule');
+INSERT INTO hysteria_config (id, enabled, listen_port) VALUES (1, 1, 443);
+`
+	if _, err := rawDB.Exec(v2DDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v2 sqlite failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := Open(dbPath, key)
+	if err != nil {
+		t.Fatalf("db.Open upgrade from v2 failed: %v", err)
+	}
+	defer store.Close()
+
+	var verCount int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&verCount); err != nil {
+		t.Fatal(err)
+	}
+	if verCount != 1 {
+		t.Fatalf("expected migration v3 recorded once, got %d", verCount)
+	}
+
+	var disableStatelessReset int
+	var trafficStatsSecretEnc string
+	if err := store.DB().QueryRow(`
+		SELECT disable_stateless_reset, traffic_stats_secret_enc
+		FROM hysteria_config WHERE id = 1
+	`).Scan(&disableStatelessReset, &trafficStatsSecretEnc); err != nil {
+		t.Fatalf("query upgraded hysteria_config row failed: %v", err)
+	}
+	if disableStatelessReset != 0 || trafficStatsSecretEnc != "" {
+		t.Fatalf("unexpected v3 column defaults: disable_stateless_reset=%d traffic_stats_secret_enc=%q",
+			disableStatelessReset, trafficStatsSecretEnc)
+	}
+
+	// Verify migrateHysteriaV3 itself is idempotent when executed again.
+	tx, err := store.DB().Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateHysteriaV3(tx); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("second migrateHysteriaV3 run failed: %v", err)
+	}
+	_ = tx.Commit()
+}

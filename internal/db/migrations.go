@@ -409,6 +409,13 @@ func migrateKeepaliveV2(tx *sql.Tx) error {
 }
 
 func migrateHysteriaV3(tx *sql.Tx) error {
+	var tableCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='hysteria_config'`).Scan(&tableCount); err != nil {
+		return fmt.Errorf("check hysteria_config existence: %w", err)
+	}
+	if tableCount == 0 {
+		return nil
+	}
 	return ensureTableColumns(tx, "hysteria_config", []columnDef{
 		{"disable_stateless_reset", "INTEGER NOT NULL DEFAULT 0"},
 		{"traffic_stats_secret_enc", "TEXT NOT NULL DEFAULT ''"},
