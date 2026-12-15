@@ -484,7 +484,7 @@ func DetectDynamicScope(store *db.Store, paths config.Paths) DynamicScope {
 		scope.HasExternalPG = pgEnc != ""
 		scope.PGVersion = pgVer
 		if scope.HasExternalPG {
-			scope.PGDumpBinary = findPGTool("pg_dump", pgVer)
+			scope.PGDumpBinary = findPGToolFn("pg_dump", pgVer)
 		}
 
 		for _, s := range querySiteBackupTargets(store) {
@@ -709,7 +709,7 @@ func BuildEncryptedBackupWithOptions(ctx context.Context, paths config.Paths, st
 					}
 				}
 				manifest.PGVersion = pgVer
-				pgDumpBin := findPGTool("pg_dump", pgVer)
+				pgDumpBin := findPGToolFn("pg_dump", pgVer)
 				if pgDumpBin == "" {
 					note := "已配置外部 PostgreSQL，但系统未找到对应版本 pg_dump（请安装 postgresql-client），已跳过远程 PostgreSQL 导出并继续打包其余模块"
 					if strings.TrimSpace(pgVer) != "" {

@@ -945,7 +945,7 @@ func (r *recordingBackupRunner) RunWithEnv(_ context.Context, extraEnv []string,
 		env:  append([]string(nil), extraEnv...),
 	})
 	r.mu.Unlock()
-	if bin == "pg_dump" {
+	if filepath.Base(bin) == "pg_dump" {
 		for i := 0; i < len(args)-1; i++ {
 			if args[i] == "-f" {
 				_ = os.WriteFile(args[i+1], []byte("PGDMP-FAKE-DUMP"), 0600)
@@ -1054,7 +1054,7 @@ func TestExecuteRestoreTargetPGDSNSwitchRcloneWebDAVAndPanelFirewall(t *testing.
 	sawEnableRclone := false
 	sawRestartRclone := false
 	for _, c := range restoreRunner1.cmds {
-		if c.bin == "pg_restore" {
+		if filepath.Base(c.bin) == "pg_restore" {
 			joined := strings.Join(c.args, " ")
 			if strings.Contains(joined, "-h newpg.example.com") && strings.Contains(joined, "-p 5433") && strings.Contains(joined, "-d teldrive_new") {
 				for _, e := range c.env {
@@ -1129,7 +1129,7 @@ func TestExecuteRestoreTargetPGDSNSwitchRcloneWebDAVAndPanelFirewall(t *testing.
 	}
 	sawPGRestoreOld := false
 	for _, c := range restoreRunner2.cmds {
-		if c.bin == "pg_restore" && strings.Contains(strings.Join(c.args, " "), "-h oldpg.example.com") {
+		if filepath.Base(c.bin) == "pg_restore" && strings.Contains(strings.Join(c.args, " "), "-h oldpg.example.com") {
 			sawPGRestoreOld = true
 		}
 	}
