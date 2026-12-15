@@ -708,3 +708,213 @@ func TestGitHubConnectionSuccessAndErrors(t *testing.T) {
 		t.Fatalf("expected HTTP 404 error, got: %v", err)
 	}
 }
+
+func TestModularBackupSiteSourceOpenListDBMissingPGDumpAndPartialRestore(t *testing.T) {
+	store, paths := setupTestEnv(t)
+
+	// 1. Seed site with source + built-in sqlite DB, OpenList config + data.db, Aria2 conf + session,
+	//    Teldrive external PG DSN (without pg_dump installed), Xray node, and installed app.
+	siteRoot := filepath.Join(t.TempDir(), "www", "blog.example.com")
+	if err := os.MkdirAll(filepath.Join(siteRoot, "usr"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteRoot, "index.php"), []byte("<?php echo 'hello';"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteRoot, "usr/typecho.db"), []byte("SQLITE-SITE-DB"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`
+		INSERT INTO sites (domain, site_type, root_path, enabled)
+		VALUES ('blog.example.com', 'php', ?, 1)
+	`, siteRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.MkdirAll(paths.OpenListDataDir, 0755)
+	_ = os.WriteFile(filepath.Join(paths.OpenListDataDir, "config.json"), []byte(`{"scheme":{"http_port":5244}}`), 0600)
+	_ = os.WriteFile(filepath.Join(paths.OpenListDataDir, "data.db"), []byte("OPENLIST-SQLITE-DATA"), 0600)
+
+	_ = os.MkdirAll(filepath.Dir(paths.Aria2ConfigPath), 0755)
+	_ = os.WriteFile(paths.Aria2ConfigPath, []byte("enable-rpc=true\n"), 0600)
+	aria2SessionSrc := filepath.Join(filepath.Dir(paths.Aria2ConfigPath), "aria2.session")
+	_ = os.WriteFile(aria2SessionSrc, []byte("gid=aria2-task-1\n"), 0644)
+
+	pgDSNEnc, err := store.Encrypt("postgres://u:secretpass@pg.example.com:5432/teldrive?sslmode=require")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signEnc, _ := store.Encrypt("sign-key-source")
+	dataEnc, _ := store.Encrypt("data-key-source")
+	keysEnc, _ := store.Encrypt(`{"1":"enc-key-source"}`)
+	hashEnc, _ := store.Encrypt("tg-hash-source")
+	if _, err := store.DB().Exec(`
+		INSERT INTO teldrive_configs (
+			id, pg_dsn_enc, pg_version, signing_key_enc, data_key_enc,
+			allowed_users, active_key_version, encryption_keys_enc,
+			tg_app_id, tg_app_hash_enc, upload_threads, stage
+		) VALUES (1, ?, '99.9', ?, ?, '["alice"]', '1', ?, 12345, ?, 8, 1)
+	`, pgDSNEnc, signEnc, dataEnc, keysEnc, hashEnc); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.SetSetting(config.SettingAria2RPCSecret, "aria2-rpc-secret-source", true)
+	_ = store.SetSetting(config.SettingPanelPort, "11111", false)
+	_ = store.SetSetting(config.SettingPanelEntryPath, "old-panel-entry", false)
+	if _, err := store.DB().Exec(`INSERT INTO xray_config (id, enabled, listen_port) VALUES (1, 1, 443)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`
+		INSERT INTO software_packages (slug, display_name, category, installed_version, install_status, install_method)
+		VALUES ('openlist', 'OpenList', 'drive', 'v4.0.0', 'installed', 'snapshot')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Chinese export filename tags
+	if got := FormatBackupExportFilename("backup-20261215", []string{ModuleSites, ModuleKeepalive}); got != "backup-20261215-只搬网站.enc" {
+		t.Fatalf("unexpected sites+keepalive filename: %s", got)
+	}
+	if got := FormatBackupExportFilename("backup-20261215", []string{ModuleDrive}); got != "backup-20261215-只搬网盘.enc" {
+		t.Fatalf("unexpected drive filename: %s", got)
+	}
+	if got := FormatBackupExportFilename("backup-20261215", nil); got != "backup-20261215-整机搬家.enc" {
+		t.Fatalf("unexpected full filename: %s", got)
+	}
+
+	// Ensure pg_dump lookup misses by using an unrealistic version "99.9" + restricted PATH
+	t.Setenv("PATH", t.TempDir())
+	var logs []string
+	pass := "ModularBackupPass!2026"
+	packRes, err := BuildEncryptedBackupWithOptions(context.Background(), paths, store, mockRunner{}, BackupOptions{
+		Tag:        "backup-mod-1",
+		AppVersion: "v2.0.2",
+		Passphrase: pass,
+		Modules:    []string{ModuleSites, ModuleDrive, ModuleApps},
+	}, func(msg string) {
+		logs = append(logs, msg)
+	})
+	if err != nil {
+		t.Fatalf("BuildEncryptedBackupWithOptions failed despite missing pg_dump: %v", err)
+	}
+
+	// Verify pg_dump absence wrote Chinese note & log without aborting
+	foundNote := false
+	for _, n := range packRes.Manifest.Notes {
+		if strings.Contains(n, "pg_dump") && strings.Contains(n, "跳过") {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected non-fatal pg_dump skip note in manifest.Notes, got %+v", packRes.Manifest.Notes)
+	}
+
+	// Verify archive contains site source + sqlite, openlist data.db, aria2.session, and omits core/vps-hub.db & xray
+	arcMap := make(map[string]bool)
+	for _, it := range packRes.Manifest.Items {
+		arcMap[it.ArchivePath] = true
+	}
+	for _, wantArc := range []string{
+		"modules/db.json",
+		"sites/blog.example.com/index.php",
+		"sites/blog.example.com/usr/typecho.db",
+		"configs/openlist/config.json",
+		"configs/openlist/data.db",
+		"configs/aria2/aria2.conf",
+		"configs/aria2/aria2.session",
+	} {
+		if !arcMap[wantArc] {
+			t.Fatalf("manifest missing expected archive item %q; items=%+v", wantArc, packRes.Manifest.Items)
+		}
+	}
+	for _, unwanted := range []string{"core/vps-hub.db", "core/master.key", "configs/xray/config.json"} {
+		if arcMap[unwanted] {
+			t.Fatalf("partial backup (sites+drive+apps) must not contain %q", unwanted)
+		}
+	}
+	if len(packRes.Manifest.InstalledApps) != 1 || packRes.Manifest.InstalledApps[0].Slug != "openlist" {
+		t.Fatalf("expected installed_apps to contain openlist, got %+v", packRes.Manifest.InstalledApps)
+	}
+
+	// Prepare a fresh target VPS environment with its own master.key, panel port, entry path, admin user, and xray config.
+	targetStore, targetPaths := setupTestEnv(t)
+	_ = targetStore.SetSetting(config.SettingPanelPort, "55555", false)
+	_ = targetStore.SetSetting(config.SettingPanelEntryPath, "new-host-entry", false)
+	if _, err := targetStore.CreateAdmin("newadmin", "new-host-hash"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := targetStore.DB().Exec(`INSERT INTO xray_config (id, enabled, listen_port) VALUES (1, 0, 8443)`); err != nil {
+		t.Fatal(err)
+	}
+	origMasterKeyBytes, _ := os.ReadFile(targetPaths.MasterKeyPath)
+
+	// Verify InspectArchive reports available modules and installed_apps comparison
+	insPre, err := InspectArchive(packRes.EncryptedBytes, pass)
+	if err != nil {
+		t.Fatalf("InspectArchive failed: %v", err)
+	}
+	if len(insPre.AvailableModules) != 3 || insPre.AvailableModules[0] != ModuleSites || insPre.AvailableModules[1] != ModuleDrive || insPre.AvailableModules[2] != ModuleApps {
+		t.Fatalf("unexpected AvailableModules: %+v", insPre.AvailableModules)
+	}
+	if len(insPre.AppComparisons) != 1 || insPre.AppComparisons[0].Slug != "openlist" {
+		t.Fatalf("expected openlist in AppComparisons, got %+v", insPre.AppComparisons)
+	}
+
+	// Remove source site files to prove ExecuteRestore restores them onto siteRoot
+	_ = os.RemoveAll(siteRoot)
+
+	// Partial restore ONLY sites + drive (no panel, no nodes)
+	ins, err := ExecuteRestore(context.Background(), targetPaths, mockRunner{}, packRes.EncryptedBytes, pass, RestoreOptions{
+		Modules: []string{ModuleSites, ModuleDrive},
+	}, nil)
+	if err != nil {
+		t.Fatalf("partial ExecuteRestore failed: %v", err)
+	}
+	if ins.PanelRestored {
+		t.Fatalf("expected PanelRestored=false when panel module not selected")
+	}
+
+	// Verify target host master.key, admin user, panel port, entry path, and xray_config were NOT overwritten
+	afterKeyBytes, _ := os.ReadFile(targetPaths.MasterKeyPath)
+	if !bytes.Equal(origMasterKeyBytes, afterKeyBytes) {
+		t.Fatalf("partial restore without panel must NOT overwrite target master.key")
+	}
+	if port, _ := targetStore.GetSettingOrDefault(config.SettingPanelPort, ""); port != "55555" {
+		t.Fatalf("expected target panel_port=55555 preserved, got %q", port)
+	}
+	if entry, _ := targetStore.GetSettingOrDefault(config.SettingPanelEntryPath, ""); entry != "new-host-entry" {
+		t.Fatalf("expected target panel_entry_path=new-host-entry preserved, got %q", entry)
+	}
+	admin, _ := targetStore.GetPrimaryAdmin()
+	if admin == nil || admin.Username != "newadmin" {
+		t.Fatalf("expected target admin user preserved, got %+v", admin)
+	}
+	var xrayPort int
+	if err := targetStore.DB().QueryRow(`SELECT listen_port FROM xray_config WHERE id = 1`).Scan(&xrayPort); err != nil || xrayPort != 8443 {
+		t.Fatalf("expected target xray_config untouched (listen_port=8443), got %d err=%v", xrayPort, err)
+	}
+
+	// Verify site source + sqlite, openlist data.db, aria2.session restored
+	if gotSite, rErr := os.ReadFile(filepath.Join(siteRoot, "usr/typecho.db")); rErr != nil || string(gotSite) != "SQLITE-SITE-DB" {
+		t.Fatalf("expected site sqlite restored, got %q err=%v", string(gotSite), rErr)
+	}
+	if gotOL, rErr := os.ReadFile(filepath.Join(targetPaths.OpenListDataDir, "data.db")); rErr != nil || string(gotOL) != "OPENLIST-SQLITE-DATA" {
+		t.Fatalf("expected openlist data.db restored, got %q err=%v", string(gotOL), rErr)
+	}
+	if gotAria, rErr := os.ReadFile(filepath.Join(filepath.Dir(targetPaths.Aria2ConfigPath), "aria2.session")); rErr != nil || string(gotAria) != "gid=aria2-task-1\n" {
+		t.Fatalf("expected aria2.session restored, got %q err=%v", string(gotAria), rErr)
+	}
+
+	// Verify merged DB secrets were re-encrypted with target host's master.key
+	var targetPGEnc string
+	if err := targetStore.DB().QueryRow(`SELECT pg_dsn_enc FROM teldrive_configs WHERE id = 1`).Scan(&targetPGEnc); err != nil {
+		t.Fatalf("expected teldrive_configs merged into target DB: %v", err)
+	}
+	decDSN, err := targetStore.Decrypt(targetPGEnc)
+	if err != nil || !strings.Contains(decDSN, "pg.example.com") {
+		t.Fatalf("expected re-encrypted pg_dsn decryptable by target master.key, got %q err=%v", decDSN, err)
+	}
+	gotAriaSecret, err := targetStore.GetSettingOrDefault(config.SettingAria2RPCSecret, "")
+	if err != nil || gotAriaSecret != "aria2-rpc-secret-source" {
+		t.Fatalf("expected re-encrypted aria2_rpc_secret_enc=aria2-rpc-secret-source, got %q err=%v", gotAriaSecret, err)
+	}
+}

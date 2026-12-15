@@ -137,6 +137,7 @@ func (s *Server) buildMux() http.Handler {
 	protected.HandleFunc("PUT /api/backup/config", s.handleBackupSaveConfig)
 	protected.HandleFunc("POST /api/backup/test-github", s.handleBackupTestGitHub)
 	protected.HandleFunc("POST /api/backup/run", s.handleBackupRun)
+	protected.HandleFunc("POST /api/backup/export", s.handleBackupExport)
 	protected.HandleFunc("GET /api/backup/github-releases", s.handleBackupGitHubReleases)
 	protected.HandleFunc("POST /api/backup/inspect-github", s.handleBackupInspectGitHub)
 	protected.HandleFunc("POST /api/backup/restore-github", s.handleBackupRestoreGitHub)

@@ -162,6 +162,11 @@ func ListBackupRecords(store *db.Store, limit int) ([]BackupRecord, error) {
 // RunBackup executes a full encrypted backup, uploads to GitHub Release, prunes old releases,
 // updates BACKUPS.md, persists backup_records, and sends commercial HTML SMTP mail.
 func RunBackup(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner, publish LogPublisher, apiBase, triggerType, appVersion string) (*BackupRecord, error) {
+	return RunBackupWithOptions(ctx, paths, store, runner, publish, apiBase, triggerType, appVersion, nil)
+}
+
+// RunBackupWithOptions executes an encrypted backup for the specified modules (empty = all 6 modules).
+func RunBackupWithOptions(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner, publish LogPublisher, apiBase, triggerType, appVersion string, modules []string) (*BackupRecord, error) {
 	if publish == nil {
 		publish = func(_, _, _ string) {}
 	}
@@ -211,7 +216,12 @@ func RunBackup(ctx context.Context, paths config.Paths, store *db.Store, runner 
 		return failAndNotify("config_check", errors.New("请先完整配置私有备份仓库、GitHub PAT 与独立备份加密口令"))
 	}
 
-	packRes, packErr := BuildEncryptedBackup(ctx, paths, store, runner, tag, appVersion, passphrase, logMsg)
+	packRes, packErr := BuildEncryptedBackupWithOptions(ctx, paths, store, runner, BackupOptions{
+		Tag:        tag,
+		AppVersion: appVersion,
+		Passphrase: passphrase,
+		Modules:    modules,
+	}, logMsg)
 	if packErr != nil {
 		stage := "tar_pack"
 		if packRes != nil && packRes.FailedStage != "" {
@@ -751,8 +761,8 @@ func updateSanitizedBackupsMD(ctx context.Context, client *http.Client, apiBase,
 }
 
 func buildSanitizedReleaseBody(m Manifest, sizeBytes int64, sha256Hex string) string {
-	return fmt.Sprintf("Host=%s | Arch=%s | Size=%s | Teldrive=%v | PGDump=%v | SHA256=%s",
-		m.Hostname, m.Arch, formatHumanBytes(sizeBytes), m.HasTeldrive, m.HasPGDump, sha256Hex)
+	return fmt.Sprintf("Host=%s | Arch=%s | Modules=%s | Size=%s | Teldrive=%v | PGDump=%v | SHA256=%s",
+		m.Hostname, m.Arch, FormatModulesSummaryCN(m.Modules), formatHumanBytes(sizeBytes), m.HasTeldrive, m.HasPGDump, sha256Hex)
 }
 
 func sendBackupSuccessMail(ctx context.Context, store *db.Store, packRes *PackResult, duration string, keepCount int) {

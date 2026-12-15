@@ -19,6 +19,7 @@ import (
 	"github.com/meijia115/2027vpshub/internal/crypto"
 	"github.com/meijia115/2027vpshub/internal/db"
 	"github.com/meijia115/2027vpshub/internal/sys"
+	"github.com/meijia115/2027vpshub/internal/webmgr"
 )
 
 // TeldriveStage1Request captures Stage 1 settings aligned with Teldrive 2.0 config.sample.toml.
@@ -400,7 +401,7 @@ func SaveTeldriveStage2(ctx context.Context, paths config.Paths, store *db.Store
 		return errors.New("请先完成阶段 1 基础配置并保存")
 	}
 
-	rcloneConf := fmt.Sprintf("[teldrive]\ntype = teldrive\nurl = http://127.0.0.1:8080\naccess_token = %s\n", token)
+	rcloneConf := fmt.Sprintf("[teldrive]\ntype = teldrive\napi_host = http://127.0.0.1:8080\napi_key = %s\n", token)
 	if err := os.MkdirAll(filepath.Dir(paths.RcloneConfigPath), 0750); err != nil {
 		return err
 	}
@@ -468,6 +469,10 @@ func mergeExistingTeldriveSecrets(store *db.Store, req TeldriveStage1Request) (T
 }
 
 func upsertTeldriveProxySite(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner, domain string) error {
+	domain = strings.TrimSpace(domain)
+	if err := webmgr.ValidateDomain(domain); err != nil {
+		return err
+	}
 	_, err := store.DB().Exec(`
 		INSERT INTO sites (domain, site_type, upstream_url, enabled)
 		VALUES (?, 'proxy', 'http://127.0.0.1:8080', 1)
@@ -480,25 +485,8 @@ func upsertTeldriveProxySite(ctx context.Context, paths config.Paths, store *db.
 	if err != nil {
 		return err
 	}
-	snippet := fmt.Sprintf(`%s:8443 {
-	tls %s %s
-	@blocked path *.sqlite* */.env* */.git*
-	respond @blocked 403
-	reverse_proxy http://127.0.0.1:8080
-}
-`, domain, paths.PanelCertPath, paths.PanelKeyPath)
-
-	target := filepath.Join(paths.CaddySitesDir, domain+".caddy")
-	if sys.CommandExists("caddy") {
-		if err := os.MkdirAll(paths.CaddySitesDir, 0755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(target, []byte(snippet), 0644); err != nil {
-			return err
-		}
-		_, _ = runner.Run(ctx, "systemctl", "reload", "caddy")
-	}
-	return nil
+	_, err = webmgr.SyncCaddyfile(ctx, paths, store, runner)
+	return err
 }
 
 // EnsureAria2Initialized initializes default Aria2 settings & config file if missing.

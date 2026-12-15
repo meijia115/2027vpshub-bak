@@ -65,6 +65,7 @@ func newTestStore(t *testing.T) (*db.Store, config.Paths) {
 		DBPath:             filepath.Join(dir, "test.db"),
 		PanelCertPath:      filepath.Join(dir, "panel.crt"),
 		PanelKeyPath:       filepath.Join(dir, "panel.key"),
+		CaddyfilePath:      filepath.Join(dir, "Caddyfile"),
 		CaddySitesDir:      filepath.Join(dir, "caddy-sites"),
 		SystemdDir:         filepath.Join(dir, "systemd"),
 		TeldriveConfigPath: filepath.Join(dir, "teldrive", "config.toml"),
@@ -313,8 +314,27 @@ func TestTeldriveTOMLAndTwoStageWizard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read rclone.conf: %v", err)
 	}
-	if !strings.Contains(string(rcBytes), "access_token = td-api-token-xyz") {
-		t.Fatalf("unexpected rclone.conf: %s", string(rcBytes))
+	rcStr := string(rcBytes)
+	if !strings.Contains(rcStr, "api_host = http://127.0.0.1:8080") || !strings.Contains(rcStr, "api_key = td-api-token-xyz") {
+		t.Fatalf("expected api_host and api_key in rclone.conf:\n%s", rcStr)
+	}
+	if strings.Contains(rcStr, "access_token") || strings.Contains(rcStr, "url =") {
+		t.Fatalf("legacy rclone fields must not appear in rclone.conf:\n%s", rcStr)
+	}
+
+	// Verify Teldrive auto-proxy site rebuilds full Caddyfile rather than writing orphaned *.caddy
+	if err := upsertTeldriveProxySite(context.Background(), paths, store, runner, "pan.example.com"); err != nil {
+		t.Fatalf("upsertTeldriveProxySite failed: %v", err)
+	}
+	caddyBytes, err := os.ReadFile(paths.CaddyfilePath)
+	if err != nil {
+		t.Fatalf("expected Caddyfile created by upsertTeldriveProxySite: %v", err)
+	}
+	if !strings.Contains(string(caddyBytes), "https://pan.example.com:8443") || !strings.Contains(string(caddyBytes), "reverse_proxy http://127.0.0.1:8080") {
+		t.Fatalf("unexpected Caddyfile content:\n%s", string(caddyBytes))
+	}
+	if _, err := os.Stat(filepath.Join(paths.CaddySitesDir, "pan.example.com.caddy")); !os.IsNotExist(err) {
+		t.Fatalf("must not write orphaned sites-enabled .caddy drop-in")
 	}
 
 	view, err := GetTeldriveWizardView(store)

@@ -412,7 +412,15 @@ func (in *Installer) deployArchiveOrBinary(ctx context.Context, slug, dlPath, tm
 		}
 
 	case "rclone":
-		_ = sd.Stop(ctx, "rclone-webdav")
+		sdDir := in.paths.SystemdDir
+		if sdDir == "" {
+			sdDir = "/etc/systemd/system"
+		}
+		unitPath := filepath.Join(sdDir, "rclone-webdav.service")
+		unitExists := in.checkFileExists(unitPath)
+		if unitExists {
+			_ = sd.Stop(ctx, "rclone-webdav")
+		}
 		if strings.HasSuffix(dlPath, ".zip") {
 			if err := ExtractZipFiles(dlPath, map[string]string{"rclone": "/usr/local/bin/rclone"}); err != nil {
 				return err
@@ -423,6 +431,12 @@ func (in *Installer) deployArchiveOrBinary(ctx context.Context, slug, dlPath, tm
 			}
 		}
 		_ = os.Chmod("/usr/local/bin/rclone", 0755)
+		if unitExists {
+			_ = sd.Restart(ctx, "rclone-webdav")
+			in.emit("rclone", "已重启 rclone-webdav.service")
+		} else {
+			in.emit("rclone", "rclone-webdav.service 尚未创建，跳过重启（等待 Teldrive 阶段 2 配置后启动）")
+		}
 
 	case "acme":
 		unpackDir := filepath.Join(tmpDir, "acme-src")
