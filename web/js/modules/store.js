@@ -549,7 +549,7 @@
         '    <label>外部 PostgreSQL DSN ' + (st.has_pg_dsn ? '<span class="pill pill-green">已加密保存</span>' : '') +
         (st.pg_version ? ' <span class="pill pill-blue" id="td-pg-ver-badge">PG ' + api.esc(st.pg_version) + '</span>' : ' <span class="pill pill-gray" id="td-pg-ver-badge">未探测</span>') + '</label>' +
         '    <div class="btn-row">' +
-        '      <input id="td-pg-dsn" type="text" placeholder="postgres://user:pass@host:5432/teldrive?sslmode=require" style="flex:1;">' +
+        '      <input id="td-pg-dsn" type="text" placeholder="' + (st.has_pg_dsn ? "已加密保存（留空保留）" : "postgres://user:pass@host:5432/teldrive?sslmode=require") + '" style="flex:1;">' +
         '      <button id="td-test-pg" type="button" class="btn btn-ghost btn-sm">测试连通</button>' +
         '    </div>' +
         '  </div>' +
@@ -559,7 +559,7 @@
         '  <div class="form-grid">' +
         '    <div class="form-group"><label>[security] signing-key</label>' + ui.secretField({ id: "td-sign-key", genProfile: "hex64", genLabel: "生成", placeholder: st.has_signing_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
         '    <div class="form-group"><label>[security] data-key</label>' + ui.secretField({ id: "td-data-key", genProfile: "hex64", genLabel: "生成", placeholder: st.has_data_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
-        '    <div class="form-group"><label>[encryption] active-key-version</label><input id="td-enc-ver" type="text" value="' + api.esc(st.active_key_version || "v1") + '"></div>' +
+        '    <div class="form-group"><label>[encryption] active-key-version</label><input id="td-enc-ver" type="text" value="' + api.esc(st.active_key_version || "1") + '"></div>' +
         '    <div class="form-group"><label>[encryption.keys] 当前版本密钥</label>' + ui.secretField({ id: "td-enc-key", genProfile: "hex64", genLabel: "生成", placeholder: (st.key_versions || []).length ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
         '    <div class="form-group"><label>[telegram] app-id</label><input id="td-app-id" type="number" value="' + (st.tg_app_id || "") + '"></div>' +
         '    <div class="form-group"><label>[telegram] app-hash</label>' + ui.secretField({ id: "td-app-hash", copyable: false, placeholder: st.has_tg_app_hash ? "已加密保存（留空保留）" : "必填" }) + '</div>' +
@@ -630,7 +630,7 @@
 
       document.getElementById("td-save-1").addEventListener("click", async function () {
         var btn = document.getElementById("td-save-1");
-        var encVer = document.getElementById("td-enc-ver").value.trim() || "v1";
+        var encVer = document.getElementById("td-enc-ver").value.trim() || "1";
         var encKey = document.getElementById("td-enc-key").value.trim();
         var encMap = {};
         if (encKey) encMap[encVer] = encKey;

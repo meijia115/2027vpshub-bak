@@ -199,6 +199,9 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 			continue
 		}
 		if st := sd.Status(ctx, svc); st.Installed {
+			if svc == "dae" {
+				_ = sd.EnableNow(ctx, svc)
+			}
 			_ = sd.Restart(ctx, svc)
 		}
 	}

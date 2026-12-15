@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS teldrive_configs (
 	signing_key_enc TEXT NOT NULL DEFAULT '',
 	data_key_enc TEXT NOT NULL DEFAULT '',
 	allowed_users TEXT NOT NULL DEFAULT '',
-	active_key_version TEXT NOT NULL DEFAULT 'v1',
+	active_key_version TEXT NOT NULL DEFAULT '1',
 	encryption_keys_enc TEXT NOT NULL DEFAULT '',
 	tg_app_id INTEGER NOT NULL DEFAULT 0,
 	tg_app_hash_enc TEXT NOT NULL DEFAULT '',

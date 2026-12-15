@@ -296,7 +296,7 @@ func TestGeoIPDatProtobufRoundTripAndDaeSynthesis(t *testing.T) {
 	}
 	for _, want := range []string{
 		"wan_interface: auto",
-		"pname(NetworkManager, systemd-resolved, sshd) -> must_direct",
+		"pname(NetworkManager, systemd-resolved, sshd, vps-hub, vpshub) -> must_direct",
 		"l4proto(udp) && sport(443, 20000-30000) -> must_direct",
 		"31234",
 		"dip(geoip:private, 224.0.0.0/3, 'ff00::/8') -> direct",
@@ -446,6 +446,65 @@ func TestSaveDaeConfigDoesNotPolluteDBOnValidationFail(t *testing.T) {
 	_ = store.DB().QueryRow(`SELECT COUNT(*) FROM dae_config WHERE enabled = 1`).Scan(&enabledCount)
 	if enabledCount != 0 {
 		t.Fatalf("expected dae_config to remain unpolluted (enabled=0) after validation fail, got %d", enabledCount)
+	}
+}
+
+func TestSaveDaeConfigSystemdEnableNowAndDisableNow(t *testing.T) {
+	store, paths := newTestStore(t)
+	if _, err := AddOrUpdateDaeNode(store, DaeNode{
+		Kind:    "node",
+		Name:    "test-node",
+		URI:     "vless://00000000-0000-0000-0000-000000000000@example.com:443",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hasCmd := func(cmds []recordedCmd, wantBin string, wantArgs ...string) bool {
+		for _, c := range cmds {
+			if c.bin != wantBin || len(c.args) != len(wantArgs) {
+				continue
+			}
+			match := true
+			for i := range wantArgs {
+				if c.args[i] != wantArgs[i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}
+
+	enableRunner := &fakeRunner{}
+	saved, err := SaveDaeConfig(context.Background(), paths, store, enableRunner, DaeConfigView{
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveDaeConfig enable failed: %v", err)
+	}
+	if !saved.Enabled {
+		t.Fatal("expected saved.Enabled=true")
+	}
+	if !hasCmd(enableRunner.cmds, "systemctl", "enable", "--now", "dae") {
+		t.Fatalf("expected systemctl enable --now dae, got %+v", enableRunner.cmds)
+	}
+
+	disableRunner := &fakeRunner{}
+	disabled, err := SaveDaeConfig(context.Background(), paths, store, disableRunner, DaeConfigView{
+		Enabled: false,
+	})
+	if err != nil {
+		t.Fatalf("SaveDaeConfig disable failed: %v", err)
+	}
+	if disabled.Enabled {
+		t.Fatal("expected disabled.Enabled=false")
+	}
+	if !hasCmd(disableRunner.cmds, "systemctl", "disable", "--now", "dae") {
+		t.Fatalf("expected systemctl disable --now dae, got %+v", disableRunner.cmds)
 	}
 }
 

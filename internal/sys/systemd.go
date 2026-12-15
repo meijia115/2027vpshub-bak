@@ -63,8 +63,18 @@ func (m *SystemdManager) Enable(ctx context.Context, unit string) error {
 	return err
 }
 
+func (m *SystemdManager) EnableNow(ctx context.Context, unit string) error {
+	_, err := m.runner.Run(ctx, "systemctl", "enable", "--now", unit)
+	return err
+}
+
 func (m *SystemdManager) Disable(ctx context.Context, unit string) error {
 	_, err := m.runner.Run(ctx, "systemctl", "disable", unit)
+	return err
+}
+
+func (m *SystemdManager) DisableNow(ctx context.Context, unit string) error {
+	_, err := m.runner.Run(ctx, "systemctl", "disable", "--now", unit)
 	return err
 }
 

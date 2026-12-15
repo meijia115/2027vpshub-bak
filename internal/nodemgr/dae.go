@@ -155,8 +155,7 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 		_ = os.MkdirAll(filepath.Dir(paths.DaeConfigPath), 0750)
 		_ = os.WriteFile(paths.DaeConfigPath, []byte(rendered), 0600)
 		_ = os.Chmod(paths.DaeConfigPath, 0600)
-		_ = sd.Stop(ctx, "dae")
-		_ = sd.Disable(ctx, "dae")
+		_ = sd.DisableNow(ctx, "dae")
 		return GetDaeConfig(store)
 	}
 
@@ -200,10 +199,12 @@ func SaveDaeConfig(ctx context.Context, paths config.Paths, store *db.Store, run
 		return DaeConfigView{}, err
 	}
 
+	if err := sd.EnableNow(ctx, "dae"); err != nil {
+		return DaeConfigView{}, fmt.Errorf("enable dae service: %w", err)
+	}
 	if err := persistDaeConfig(store, req); err != nil {
 		return DaeConfigView{}, err
 	}
-	_ = sd.Enable(ctx, "dae")
 	return GetDaeConfig(store)
 }
 
@@ -399,7 +400,7 @@ func renderDaeConfigFromView(store *db.Store, cfg DaeConfigView) (string, error)
 
 	b.WriteString("routing {\n")
 	b.WriteString("\t# Auto anti-lockout rules for host daemons and active VPS Hub ports\n")
-	b.WriteString("\tpname(NetworkManager, systemd-resolved, sshd) -> must_direct\n")
+	b.WriteString("\tpname(NetworkManager, systemd-resolved, sshd, vps-hub, vpshub) -> must_direct\n")
 	b.WriteString(fmt.Sprintf("\tl4proto(udp) && sport(%s) -> must_direct\n", udpPorts))
 	b.WriteString(fmt.Sprintf("\tl4proto(tcp) && sport(%s) -> must_direct\n", tcpPorts))
 	b.WriteString("\tdip(geoip:private, 224.0.0.0/3, 'ff00::/8') -> direct\n")

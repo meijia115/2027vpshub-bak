@@ -245,10 +245,53 @@ func TestTeldriveTOMLAndTwoStageWizard(t *testing.T) {
 	}
 
 	tomlOut := BuildTeldriveTOML(req1)
-	for _, want := range []string{"[database]", "[security]", "[encryption]", "[encryption.keys]", "[telegram]", `signing-key = "sign-123"`, `app-id = 123456`} {
+	for _, want := range []string{
+		"[http]",
+		`address = "127.0.0.1:8080"`,
+		"[database]",
+		`url = "postgres://user:pass@db.example.com:5432/teldrive?sslmode=require"`,
+		"[security]",
+		`signing-key = "sign-123"`,
+		`data-key = "data-456"`,
+		"[encryption]",
+		"active-key-version = 1",
+		"[encryption.keys]",
+		`1 = "enc-key-v1"`,
+		"[telegram]",
+		`app-id = 123456`,
+		`upload-threads = 8`,
+	} {
 		if !strings.Contains(tomlOut, want) {
 			t.Fatalf("TOML missing %q:\n%s", want, tomlOut)
 		}
+	}
+	for _, forbidden := range []string{
+		"[server]",
+		"dsn =",
+		"max-open-connections",
+		"max-idle-connections",
+		"session-file",
+		`active-key-version = "`,
+		`"1" =`,
+		`"v1"`,
+	} {
+		if strings.Contains(tomlOut, forbidden) {
+			t.Fatalf("TOML must not contain %q:\n%s", forbidden, tomlOut)
+		}
+	}
+
+	// Also verify uppercase V prefix and numeric key versions
+	tomlUpper := BuildTeldriveTOML(TeldriveStage1Request{
+		PGDSN:            "postgres://db/td",
+		SigningKey:       "s",
+		DataKey:          "d",
+		ActiveKeyVersion: "V2",
+		EncryptionKeys:   map[string]string{"V2": "enc-2"},
+		TGAppID:          1,
+		TGAppHash:        "h",
+	})
+	if !strings.Contains(tomlUpper, "active-key-version = 2") || !strings.Contains(tomlUpper, `2 = "enc-2"`) {
+		t.Fatalf("expected V2 stripped to int32 2:\n%s", tomlUpper)
 	}
 
 	pgVer, err := SaveTeldriveStage1(context.Background(), paths, store, runner, req1)
@@ -278,8 +321,61 @@ func TestTeldriveTOMLAndTwoStageWizard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Stage != 2 || view.PGVersion != "16.4" || !view.HasAPIToken || view.RclonePort != 18080 {
+	if view.Stage != 2 || view.PGVersion != "16.4" || !view.HasAPIToken || view.RclonePort != 18080 || view.ActiveKeyVersion != "1" {
 		t.Fatalf("unexpected wizard view: %+v", view)
+	}
+}
+
+func TestAria2SessionFileCreationAndPreservation(t *testing.T) {
+	store, paths := newTestStore(t)
+	runner := &fakeRunner{}
+	sessionPath := filepath.Join(filepath.Dir(paths.Aria2ConfigPath), "aria2.session")
+
+	if _, err := EnsureAria2Initialized(paths, store); err != nil {
+		t.Fatalf("EnsureAria2Initialized failed: %v", err)
+	}
+	if _, err := os.Stat(paths.Aria2ConfigPath); err != nil {
+		t.Fatalf("expected aria2.conf created: %v", err)
+	}
+	if _, err := os.Stat(sessionPath); err != nil {
+		t.Fatalf("expected aria2.session created by EnsureAria2Initialized: %v", err)
+	}
+
+	// If session file is removed later, EnsureAria2Initialized recreates it even when aria2.conf exists
+	if err := os.Remove(sessionPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureAria2Initialized(paths, store); err != nil {
+		t.Fatalf("EnsureAria2Initialized recreate session failed: %v", err)
+	}
+	if _, err := os.Stat(sessionPath); err != nil {
+		t.Fatalf("expected aria2.session recreated: %v", err)
+	}
+
+	// SaveAria2Config preserves existing aria2.session content and creates it if missing
+	if err := os.WriteFile(sessionPath, []byte("gid=1234\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dlDir := filepath.Join(paths.BaseDir, "downloads")
+	if err := SaveAria2Config(context.Background(), paths, store, runner, "secret123", dlDir); err != nil {
+		t.Fatalf("SaveAria2Config failed: %v", err)
+	}
+	data, err := os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "gid=1234\n" {
+		t.Fatalf("expected existing aria2.session content preserved, got %q", string(data))
+	}
+
+	if err := os.Remove(sessionPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveAria2Config(context.Background(), paths, store, runner, "", dlDir); err != nil {
+		t.Fatalf("SaveAria2Config recreate session failed: %v", err)
+	}
+	if _, err := os.Stat(sessionPath); err != nil {
+		t.Fatalf("expected aria2.session created by SaveAria2Config: %v", err)
 	}
 }
 
