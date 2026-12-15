@@ -417,6 +417,7 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 	}
 
 	// Restore files for module: drive
+	var teldriveConfigUpdated bool
 	if modSet[ModuleDrive] {
 		_ = writeTarget("configs/aria2/aria2.conf", paths.Aria2ConfigPath, 0600)
 		aria2SessionDst := filepath.Join(filepath.Dir(paths.Aria2ConfigPath), "aria2.session")
@@ -439,7 +440,6 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 		_ = writeTarget("configs/teldrive/config.toml", paths.TeldriveConfigPath, 0600)
 		_ = writeTarget("configs/teldrive/rclone.conf", paths.RcloneConfigPath, 0600)
 
-		var teldriveConfigUpdated bool
 		if opts.RestorePG {
 			if dumpBytes, hasDump := files["db/teldrive.pg.dump"]; hasDump {
 				var pgErr error
