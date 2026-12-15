@@ -154,3 +154,99 @@ func TestStripHostPort(t *testing.T) {
 		}
 	}
 }
+
+func TestHostPublicIPv4OverrideSettingsAndShareHost(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		BaseDir:       dir,
+		MasterKeyPath: filepath.Join(dir, "master.key"),
+		DBPath:        filepath.Join(dir, "vps-hub.db"),
+	}
+	key, err := crypto.LoadOrCreateMasterKey(paths.MasterKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(paths.DBPath, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	entry := "aabbccddeeff0011"
+	if err := store.SetSetting(config.SettingPanelEntryPath, entry, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(config.SettingPanelPort, "34567", false); err != nil {
+		t.Fatal(err)
+	}
+	pwdHash, _ := crypto.HashPassword("PanelSecret!2026")
+	if _, err := store.CreateAdmin("admin", pwdHash); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(paths, store, config.BuildInfo{Version: "test"})
+	h := srv.Handler()
+
+	loginBody, _ := json.Marshal(map[string]string{
+		"username": "admin",
+		"password": "PanelSecret!2026",
+	})
+	loginReq := httptest.NewRequest(http.MethodPost, "/"+entry+"/api/auth/login", bytes.NewReader(loginBody))
+	loginReq.RemoteAddr = "203.0.113.10:12345"
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", loginRec.Code)
+	}
+	var loginResp struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+	sidCookie := loginRec.Result().Cookies()[0]
+
+	// Invalid IPv4 override must be rejected
+	badBody, _ := json.Marshal(map[string]any{
+		"host_public_ipv4_override": "not-an-ip",
+	})
+	badReq := httptest.NewRequest(http.MethodPut, "/"+entry+"/api/settings", bytes.NewReader(badBody))
+	badReq.AddCookie(sidCookie)
+	badReq.Header.Set("X-CSRF-Token", loginResp.CSRFToken)
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid ipv4 override, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid IPv4 override persists and takes precedence in resolveNodeShareHosts & GET /api/settings
+	goodBody, _ := json.Marshal(map[string]any{
+		"host_public_ipv4_override": "203.0.113.77",
+	})
+	goodReq := httptest.NewRequest(http.MethodPut, "/"+entry+"/api/settings", bytes.NewReader(goodBody))
+	goodReq.AddCookie(sidCookie)
+	goodReq.Header.Set("X-CSRF-Token", loginResp.CSRFToken)
+	goodRec := httptest.NewRecorder()
+	h.ServeHTTP(goodRec, goodReq)
+	if goodRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid ipv4 override, got %d: %s", goodRec.Code, goodRec.Body.String())
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/"+entry+"/api/settings", nil)
+	getReq.AddCookie(sidCookie)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	var settingsResp struct {
+		HostPublicIPv4Override string `json:"host_public_ipv4_override"`
+	}
+	_ = json.Unmarshal(getRec.Body.Bytes(), &settingsResp)
+	if settingsResp.HostPublicIPv4Override != "203.0.113.77" {
+		t.Fatalf("expected host_public_ipv4_override=203.0.113.77, got %q", settingsResp.HostPublicIPv4Override)
+	}
+
+	preferred, candidates := srv.resolveNodeShareHosts(httptest.NewRequest(http.MethodGet, "/api/nodes/xray/links", nil), "node.example.com")
+	if preferred != "203.0.113.77" {
+		t.Fatalf("expected preferred host 203.0.113.77, got %q", preferred)
+	}
+	if len(candidates) == 0 || candidates[0] != "203.0.113.77" {
+		t.Fatalf("expected first host candidate 203.0.113.77, got %+v", candidates)
+	}
+}

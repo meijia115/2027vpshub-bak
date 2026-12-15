@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -60,6 +61,11 @@ func RunInfo(ctx context.Context, paths config.Paths, jsonOut bool) error {
 	migrated := migratedStr == "true" || migratedStr == "1"
 
 	ipv4, ipv6 := sys.DetectPublicIPs(ctx)
+	if overrideRaw, _ := store.GetSettingOrDefault(config.SettingHostPublicIPv4Override, ""); strings.TrimSpace(overrideRaw) != "" {
+		if ip := net.ParseIP(strings.TrimSpace(overrideRaw)); ip != nil && ip.To4() != nil {
+			ipv4 = ip.To4().String()
+		}
+	}
 	sshPort := sys.DetectSSHPort()
 
 	host := ipv4

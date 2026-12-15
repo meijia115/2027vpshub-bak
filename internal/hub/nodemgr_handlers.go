@@ -43,9 +43,22 @@ func isBinaryInstalled(absPath, cmdName string) bool {
 	return sys.CommandExists(cmdName)
 }
 
+func (s *Server) effectiveHostPublicIPv4(detected string) string {
+	if s != nil && s.store != nil {
+		if raw, err := s.store.GetSettingOrDefault(config.SettingHostPublicIPv4Override, ""); err == nil {
+			if trimmed := stripHostPort(raw); trimmed != "" {
+				if ip := net.ParseIP(trimmed); ip != nil && ip.To4() != nil {
+					return ip.To4().String()
+				}
+			}
+		}
+	}
+	return stripHostPort(detected)
+}
+
 func (s *Server) resolveNodeShareHosts(r *http.Request, extraDomain string) (preferred string, candidates []string) {
 	info := sys.CollectHostInfo(r.Context())
-	ipv4 := stripHostPort(info.PublicIPv4)
+	ipv4 := s.effectiveHostPublicIPv4(info.PublicIPv4)
 	ipv6 := stripHostPort(info.PublicIPv6)
 	extra := stripHostPort(extraDomain)
 	panelDomRaw, _ := s.store.GetSettingOrDefault(config.SettingPanelDomain, "")

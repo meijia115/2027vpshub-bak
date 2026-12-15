@@ -315,6 +315,78 @@ func ApplyGCPPreset(store *db.Store, geoipPath string) error {
 	return CompileGeoIPDat(store, geoipPath)
 }
 
+var daeStatusFn = func(ctx context.Context, runner sys.Runner) sys.ServiceStatus {
+	return sys.NewSystemdManager(runner).Status(ctx, "dae")
+}
+
+func hasDaeVpsHubDirectRule(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.Contains(t, "vps-hub") && strings.Contains(t, "must_direct") {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureDaeConfigUpToDate checks on panel startup whether an active dae service is running a
+// legacy config.dae missing the vps-hub direct rule, and if so atomically re-renders & reloads it.
+func EnsureDaeConfigUpToDate(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner) (bool, error) {
+	if store == nil || store.DB() == nil || strings.TrimSpace(paths.DaeConfigPath) == "" {
+		return false, nil
+	}
+	if runner == nil {
+		runner = sys.ExecRunner{}
+	}
+	st := daeStatusFn(ctx, runner)
+	if st.ActiveState != "active" {
+		return false, nil
+	}
+	raw, err := os.ReadFile(paths.DaeConfigPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if hasDaeVpsHubDirectRule(string(raw)) {
+		return false, nil
+	}
+
+	if strings.TrimSpace(paths.DaeGeoIPPath) != "" {
+		if _, statErr := os.Stat(paths.DaeGeoIPPath); errors.Is(statErr, os.ErrNotExist) {
+			if gErr := CompileGeoIPDat(store, paths.DaeGeoIPPath); gErr != nil {
+				return false, fmt.Errorf("compile geoip.dat: %w", gErr)
+			}
+		}
+	}
+
+	rendered, err := RenderDaeConfig(store)
+	if err != nil {
+		return false, err
+	}
+
+	sd := sys.NewSystemdManager(runner)
+	healDaeServiceUnit(ctx, paths.SystemdDir, sd)
+
+	if err := sys.AtomicWriteAndApply(ctx, runner, sys.AtomicWriteSpec{
+		TargetPath: paths.DaeConfigPath,
+		Content:    []byte(rendered),
+		Mode:       0600,
+		ValidateCmd: func(tmp string) (string, []string) {
+			return "/usr/local/bin/dae", []string{"validate", "-c", tmp}
+		},
+		ReloadService: "dae",
+		ReloadAction:  "reload",
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // RenderDaeConfig synthesizes config.dae with auto must_direct rules, no docker0 lan_interface,
 // private + cdnip routing, and user nodes/subscriptions.
 func RenderDaeConfig(store *db.Store) (string, error) {

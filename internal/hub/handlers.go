@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -461,6 +462,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemOverview(w http.ResponseWriter, r *http.Request) {
 	hostInfo := sys.CollectHostInfo(r.Context())
+	hostInfo.PublicIPv4 = s.effectiveHostPublicIPv4(hostInfo.PublicIPv4)
 	sd := sys.NewSystemdManager(s.runner)
 	services := []sys.ServiceStatus{
 		sd.Status(r.Context(), "vps-hub"),
@@ -496,6 +498,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取系统设置失败")
 		return
 	}
+	hostIPv4Override, err := s.store.GetSettingOrDefault(config.SettingHostPublicIPv4Override, "")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取系统设置失败")
+		return
+	}
 	smtpCfg, err := notify.LoadSMTPConfig(s.store)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取 SMTP 设置失败")
@@ -505,7 +512,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	smtpCfg.Password = ""
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"github_mirror_prefix": mirror,
+		"github_mirror_prefix":     mirror,
+		"host_public_ipv4_override": hostIPv4Override,
 		"smtp": map[string]any{
 			"enabled":      smtpCfg.Enabled,
 			"host":         smtpCfg.Host,
@@ -522,8 +530,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	sess, _ := auth.SessionFromContext(r.Context())
 	var req struct {
-		GitHubMirrorPrefix string `json:"github_mirror_prefix"`
-		SMTP               struct {
+		GitHubMirrorPrefix     string `json:"github_mirror_prefix"`
+		HostPublicIPv4Override string `json:"host_public_ipv4_override"`
+		SMTP                   struct {
 			Enabled  bool   `json:"enabled"`
 			Host     string `json:"host"`
 			Port     int    `json:"port"`
@@ -546,6 +555,20 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.SetSetting(config.SettingGitHubMirror, mirror, false); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存加速前缀失败")
+		return
+	}
+
+	ipv4Override := strings.TrimSpace(req.HostPublicIPv4Override)
+	if ipv4Override != "" {
+		ip := net.ParseIP(ipv4Override)
+		if ip == nil || ip.To4() == nil {
+			writeError(w, http.StatusBadRequest, "锁定宿主机公网 IPv4 必须是有效的 IPv4 地址（或留空自动探测）")
+			return
+		}
+		ipv4Override = ip.To4().String()
+	}
+	if err := s.store.SetSetting(config.SettingHostPublicIPv4Override, ipv4Override, false); err != nil {
+		writeError(w, http.StatusInternalServerError, "保存宿主机公网 IPv4 锁定设置失败")
 		return
 	}
 
@@ -636,6 +659,7 @@ func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hostInfo := sys.CollectHostInfo(r.Context())
+	hostInfo.PublicIPv4 = s.effectiveHostPublicIPv4(hostInfo.PublicIPv4)
 	port, _ := s.store.GetSettingOrDefault(config.SettingPanelPort, "")
 	entryPath := s.getEntryPath()
 	entryURL := fmt.Sprintf("https://%s:%s/%s/", hostInfo.PublicIPv4, port, entryPath)

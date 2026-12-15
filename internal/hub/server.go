@@ -228,6 +228,11 @@ func (s *Server) Run(ctx context.Context) error {
 			log.Printf("warning: failed to sync firewall chains on startup: %v", fwErr)
 		}
 	}
+	if patched, daeErr := nodemgr.EnsureDaeConfigUpToDate(syncCtx, s.paths, s.store, s.runner); daeErr != nil {
+		log.Printf("warning: failed to hot-patch legacy dae config on startup: %v", daeErr)
+	} else if patched {
+		log.Printf("info: hot-patched legacy dae config with vps-hub direct rule and reloaded dae")
+	}
 	cancel()
 
 	webmgr.StartCertScheduler(ctx, s.paths, s.store, s.runner, s.sse.Publish)

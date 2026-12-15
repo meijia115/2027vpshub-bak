@@ -5,6 +5,14 @@
   var tipPortal = null;
   var activeTipBtn = null;
   var backdropDownTarget = null;
+  var ENCRYPTED_SAVED_HINT = "原密钥已加密托管（留空即保留），如需更换请直接输入新值";
+
+  function isEncryptedSavedEmpty(inp) {
+    if (!inp || String(inp.value || "") !== "") return false;
+    if (inp.getAttribute("data-ui-has-saved") === "1") return true;
+    var ph = String(inp.getAttribute("placeholder") || "");
+    return ph.indexOf("已加密保存") !== -1;
+  }
 
   var CHARSETS = {
     urlsafe: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
@@ -97,15 +105,16 @@
     var copyable = opts.copyable !== false;
     var baseCls = opts.mono === false ? "" : "mono";
     var isNativePwd = !!opts.nativePassword;
+    var hasSavedAttr = opts.hasSaved ? ' data-ui-has-saved="1"' : "";
     var html = '<div class="gh-input-group">';
 
     if (isNativePwd) {
       var nativeType = opts.defaultVisible ? "text" : "password";
       var ac = opts.autocomplete || "new-password";
-      html += '<input id="' + api.esc(id) + '" class="' + baseCls + '" type="' + nativeType + '" data-ui-native-pwd="1" value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="' + api.esc(ac) + '">';
+      html += '<input id="' + api.esc(id) + '" class="' + baseCls + '" type="' + nativeType + '" data-ui-native-pwd="1"' + hasSavedAttr + ' value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="' + api.esc(ac) + '">';
     } else {
       var maskedCls = opts.defaultVisible ? baseCls : (baseCls ? (baseCls + " secret-masked") : "secret-masked");
-      html += '<input id="' + api.esc(id) + '" class="' + maskedCls + '" type="text" data-ui-masked="1" value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false">';
+      html += '<input id="' + api.esc(id) + '" class="' + maskedCls + '" type="text" data-ui-masked="1"' + hasSavedAttr + ' value="' + api.esc(val) + '" placeholder="' + api.esc(ph) + '" autocomplete="off" data-bwignore="true" data-1p-ignore="true" data-lpignore="true" spellcheck="false">';
     }
     html += '<button type="button" class="gh-ig-btn" data-ui-eye="' + api.esc(id) + '" title="显示/隐藏">' + (opts.defaultVisible ? "隐藏" : "显示") + '</button>';
     if (profile) {
@@ -244,6 +253,10 @@
       if (eyeBtn) {
         var inp = document.getElementById(eyeBtn.getAttribute("data-ui-eye"));
         if (inp) {
+          if (isEncryptedSavedEmpty(inp)) {
+            api.toast(ENCRYPTED_SAVED_HINT);
+            return;
+          }
           if (inp.getAttribute("data-ui-native-pwd") === "1" || (inp.type === "password" && inp.getAttribute("data-ui-masked") !== "1")) {
             var toText = inp.type === "password";
             inp.type = toText ? "text" : "password";
@@ -276,7 +289,13 @@
       var copyBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ui-copy]") : null;
       if (copyBtn) {
         var cInp = document.getElementById(copyBtn.getAttribute("data-ui-copy"));
-        if (cInp) copyText(cInp.value, "已复制到剪贴板");
+        if (cInp) {
+          if (isEncryptedSavedEmpty(cInp)) {
+            api.toast(ENCRYPTED_SAVED_HINT);
+            return;
+          }
+          copyText(cInp.value, "已复制到剪贴板");
+        }
         return;
       }
 

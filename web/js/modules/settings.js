@@ -273,6 +273,11 @@
         '      <label>GitHub Release 加速前缀（留空直连 GitHub）</label>' +
         '      <input id="set-mirror" type="text" placeholder="例如 https://ghfast.top/" value="' + api.esc(cfg.github_mirror_prefix || "") + '">' +
         '    </div>' +
+        '    <div class="form-group">' +
+        '      <label>锁定宿主机公网 IPv4（留空则自动探测）</label>' +
+        '      <input id="set-public-ipv4" class="mono" type="text" placeholder="例如 1.2.3.4（留空则自动探测）" value="' + api.esc(cfg.host_public_ipv4_override || "") + '">' +
+        '      <div class="form-hint">开启 dae 等透明代理时若探测到出口 IP，可在此锁定宿主机真实公网 IPv4，优先用于节点分享链接与面板入口展示。</div>' +
+        '    </div>' +
         '    <hr class="settings-divider">' +
         '    <div class="form-group">' +
         '      <label class="check-row"><input id="smtp-enabled" type="checkbox" ' + (smtp.enabled ? "checked" : "") + '> 启用统一商业风 HTML SMTP 邮件告警</label>' +
@@ -285,7 +290,7 @@
         '      <div class="form-group"><label>端口</label><input id="smtp-port" type="number" value="' + (smtp.port || 587) + '"></div>' +
         '      <div class="form-group"><label>TLS 加密方式</label><select id="smtp-tls"><option value="starttls">STARTTLS (587)</option><option value="tls">SSL/TLS (465)</option><option value="none">无加密 (25)</option></select></div>' +
         '      <div class="form-group"><label>SMTP 用户名</label><input id="smtp-user" type="text" value="' + api.esc(smtp.username || "") + '"></div>' +
-        '      <div class="form-group"><label>SMTP 密码 / 授权码' + (smtp.has_password ? ' <span class="pill pill-green">已加密保存，留空不变</span>' : '') + '</label>' + ui.secretField({ id: "smtp-pass", copyable: false, placeholder: smtp.has_password ? "••••••••" : "输入密码或应用专用密码" }) + '</div>' +
+        '      <div class="form-group"><label>SMTP 密码 / 授权码' + (smtp.has_password ? ' <span class="pill pill-green">已加密保存，留空不变</span>' : '') + '</label>' + ui.secretField({ id: "smtp-pass", copyable: false, hasSaved: !!smtp.has_password, placeholder: smtp.has_password ? "••••••••" : "输入密码或应用专用密码" }) + '</div>' +
         '      <div class="form-group"><label>发件人地址 (From)</label><input id="smtp-from" type="text" placeholder="VPS Hub <noreply@example.com>" value="' + api.esc(smtp.from || "") + '"></div>' +
         '    </div>' +
         '    <div class="form-group"><label>默认收件人 (To，多个用逗号分隔)</label><input id="smtp-to" type="text" placeholder="admin@example.com" value="' + api.esc(smtp.to || "") + '"></div>' +
@@ -302,6 +307,7 @@
         try {
           await api.put("/api/settings", {
             github_mirror_prefix: document.getElementById("set-mirror").value.trim(),
+            host_public_ipv4_override: document.getElementById("set-public-ipv4").value.trim(),
             smtp: {
               enabled: document.getElementById("smtp-enabled").checked,
               host: document.getElementById("smtp-host").value.trim(),
@@ -314,6 +320,9 @@
             }
           });
           api.toast("系统设置已加密保存", "success");
+          if (global.VpsApp && typeof global.VpsApp.refreshOverview === "function") {
+            global.VpsApp.refreshOverview();
+          }
           renderNotifyTab(container);
         } catch (err) {
           api.toast(err.message, "error");

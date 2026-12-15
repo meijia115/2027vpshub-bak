@@ -557,12 +557,12 @@
         '    <button id="td-gen-keys" type="button" class="btn btn-ghost btn-sm">一键随机生成 Signing / Data / Encryption 密钥</button>' +
         '  </div>' +
         '  <div class="form-grid">' +
-        '    <div class="form-group"><label>[security] signing-key</label>' + ui.secretField({ id: "td-sign-key", genProfile: "hex64", genLabel: "生成", placeholder: st.has_signing_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
-        '    <div class="form-group"><label>[security] data-key</label>' + ui.secretField({ id: "td-data-key", genProfile: "hex64", genLabel: "生成", placeholder: st.has_data_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
+        '    <div class="form-group"><label>[security] signing-key</label>' + ui.secretField({ id: "td-sign-key", genProfile: "hex64", genLabel: "生成", hasSaved: !!st.has_signing_key, placeholder: st.has_signing_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
+        '    <div class="form-group"><label>[security] data-key</label>' + ui.secretField({ id: "td-data-key", genProfile: "hex64", genLabel: "生成", hasSaved: !!st.has_data_key, placeholder: st.has_data_key ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
         '    <div class="form-group"><label>[encryption] active-key-version</label><input id="td-enc-ver" type="text" value="' + api.esc(st.active_key_version || "1") + '"></div>' +
-        '    <div class="form-group"><label>[encryption.keys] 当前版本密钥</label>' + ui.secretField({ id: "td-enc-key", genProfile: "hex64", genLabel: "生成", placeholder: (st.key_versions || []).length ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
+        '    <div class="form-group"><label>[encryption.keys] 当前版本密钥</label>' + ui.secretField({ id: "td-enc-key", genProfile: "hex64", genLabel: "生成", hasSaved: (st.key_versions || []).length > 0, placeholder: (st.key_versions || []).length ? "已加密保存（留空保留）" : "必填 64 位 Hex" }) + '</div>' +
         '    <div class="form-group"><label>[telegram] app-id</label><input id="td-app-id" type="number" value="' + (st.tg_app_id || "") + '"></div>' +
-        '    <div class="form-group"><label>[telegram] app-hash</label>' + ui.secretField({ id: "td-app-hash", copyable: false, placeholder: st.has_tg_app_hash ? "已加密保存（留空保留）" : "必填" }) + '</div>' +
+        '    <div class="form-group"><label>[telegram] app-hash</label>' + ui.secretField({ id: "td-app-hash", copyable: false, hasSaved: !!st.has_tg_app_hash, placeholder: st.has_tg_app_hash ? "已加密保存（留空保留）" : "必填" }) + '</div>' +
         '    <div class="form-group"><label>[security] allowed-users（逗号分隔）</label><input id="td-allowed" type="text" value="' + api.esc((st.allowed_users || []).join(",")) + '"></div>' +
         '    <div class="form-group"><label>[telegram] upload-threads</label><input id="td-threads" type="number" value="' + (st.upload_threads || 8) + '"></div>' +
         '  </div>' +
@@ -574,7 +574,7 @@
         '</div>' +
         '<div id="td-pane2" class="hidden">' +
         '  <div class="totp-hint">请先访问您的 Teldrive Web 完成 Telegram 扫码/手机号登录，并在设置中生成 API Token 后回填下方以挂载 Rclone WebDAV (127.0.0.1)。</div>' +
-        '  <div class="form-group"><label>Teldrive API / Session Token</label>' + ui.secretField({ id: "td-api-token", placeholder: st.has_api_token ? "已加密保存（输入新值覆盖）" : "粘贴 API Token" }) + '</div>' +
+        '  <div class="form-group"><label>Teldrive API / Session Token</label>' + ui.secretField({ id: "td-api-token", hasSaved: !!st.has_api_token, placeholder: st.has_api_token ? "已加密保存（输入新值覆盖）" : "粘贴 API Token" }) + '</div>' +
         '  <div class="form-group"><label>Rclone WebDAV 本地端口 (仅监听 127.0.0.1)</label><input id="td-rclone-port" type="number" value="' + (st.rclone_port || 18080) + '"></div>' +
         '  <button id="td-save-2" class="btn btn-primary" type="button">保存并启动 Rclone WebDAV</button>' +
         '</div>';
@@ -686,7 +686,7 @@
       var cfg = await api.get("/api/appstore/aria2");
       var body =
         '<div class="form-group"><label>RPC Secret ' + (cfg.has_secret ? '<span class="pill pill-green">已加密保存</span>' : '') + '</label>' +
-        ui.secretField({ id: "ar-secret", genProfile: "aria2", genLabel: "生成强密钥", placeholder: "留空保持当前 RPC 密钥不变", hint: "官方安全建议：32 位仅含 [A-Za-z0-9_-] 字符，避免 Shell/URL/RPC 转义冲突" }) +
+        ui.secretField({ id: "ar-secret", genProfile: "aria2", genLabel: "生成强密钥", hasSaved: !!cfg.has_secret, placeholder: "留空保持当前 RPC 密钥不变", hint: "官方安全建议：32 位仅含 [A-Za-z0-9_-] 字符，避免 Shell/URL/RPC 转义冲突" }) +
         '</div>' +
         '<div class="form-group"><label>默认下载目录</label><input id="ar-dir" type="text" value="' + api.esc(cfg.download_dir) + '"></div>' +
         '<button id="ar-save" class="btn btn-primary" type="button">保存并重启 Aria2</button>';

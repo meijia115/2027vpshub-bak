@@ -226,6 +226,7 @@ func (s *Server) handleBackupRestoreGitHub(w http.ResponseWriter, r *http.Reques
 		AssetID            int64    `json:"asset_id"`
 		Passphrase         string   `json:"passphrase"`
 		RestorePG          bool     `json:"restore_pg"`
+		TargetPGDSN        string   `json:"target_pg_dsn"`
 		Modules            []string `json:"modules"`
 		InstallMissingApps bool     `json:"install_missing_apps"`
 	}
@@ -247,6 +248,7 @@ func (s *Server) handleBackupRestoreGitHub(w http.ResponseWriter, r *http.Reques
 	var logs []string
 	inspect, err := backup.ExecuteRestore(ctx, s.paths, s.runner, encBytes, req.Passphrase, backup.RestoreOptions{
 		RestorePG:          req.RestorePG,
+		TargetPGDSN:        req.TargetPGDSN,
 		Modules:            req.Modules,
 		InstallMissingApps: req.InstallMissingApps,
 	}, func(msg string) {
@@ -271,6 +273,7 @@ type uploadedRestoreParams struct {
 	data               []byte
 	passphrase         string
 	restorePG          bool
+	targetPGDSN        string
 	modules            []string
 	installMissingApps bool
 }
@@ -304,6 +307,7 @@ func readUploadedBackupArchive(w http.ResponseWriter, r *http.Request) (uploaded
 	passphrase := r.FormValue("passphrase")
 	restorePGStr := strings.ToLower(strings.TrimSpace(r.FormValue("restore_pg")))
 	restorePG := restorePGStr == "true" || restorePGStr == "1"
+	targetPGDSN := strings.TrimSpace(r.FormValue("target_pg_dsn"))
 	installAppsStr := strings.ToLower(strings.TrimSpace(r.FormValue("install_missing_apps")))
 	installMissingApps := installAppsStr == "true" || installAppsStr == "1"
 	modules := parseModulesFormValue(r.FormValue("modules"))
@@ -321,6 +325,7 @@ func readUploadedBackupArchive(w http.ResponseWriter, r *http.Request) (uploaded
 		data:               data,
 		passphrase:         passphrase,
 		restorePG:          restorePG,
+		targetPGDSN:        targetPGDSN,
 		modules:            modules,
 		installMissingApps: installMissingApps,
 	}, nil
@@ -359,6 +364,7 @@ func (s *Server) handleBackupRestoreUpload(w http.ResponseWriter, r *http.Reques
 	var logs []string
 	inspect, err := backup.ExecuteRestore(ctx, s.paths, s.runner, params.data, params.passphrase, backup.RestoreOptions{
 		RestorePG:          params.restorePG,
+		TargetPGDSN:        params.targetPGDSN,
 		Modules:            params.modules,
 		InstallMissingApps: params.installMissingApps,
 	}, func(msg string) {

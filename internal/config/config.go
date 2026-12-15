@@ -70,11 +70,12 @@ const (
 
 // Canonical setting keys stored in the SQLite settings table.
 const (
-	SettingPanelPort        = "panel_port"
-	SettingPanelEntryPath   = "panel_entry_path"
-	SettingPanelDomain      = "panel_domain"
-	SettingPanelMigrated443 = "panel_migrated_443"
-	SettingGitHubMirror     = "github_mirror_prefix"
+	SettingPanelPort             = "panel_port"
+	SettingPanelEntryPath        = "panel_entry_path"
+	SettingPanelDomain           = "panel_domain"
+	SettingPanelMigrated443      = "panel_migrated_443"
+	SettingGitHubMirror          = "github_mirror_prefix"
+	SettingHostPublicIPv4Override = "host_public_ipv4_override"
 
 	SettingSMTPEnabled = "smtp_enabled"
 	SettingSMTPHost    = "smtp_host"

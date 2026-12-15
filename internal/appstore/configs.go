@@ -410,7 +410,21 @@ func SaveTeldriveStage2(ctx context.Context, paths config.Paths, store *db.Store
 	}
 
 	sd := sys.NewSystemdManager(runner)
-	unit := fmt.Sprintf(`[Unit]
+	unit := RenderRcloneWebDAVUnit(paths.RcloneConfigPath, port)
+
+	if err := sd.WriteUnitFile(ctx, filepath.Join(paths.SystemdDir, "rclone-webdav.service"), unit); err != nil {
+		return err
+	}
+	_ = sd.Enable(ctx, "rclone-webdav")
+	return sd.Restart(ctx, "rclone-webdav")
+}
+
+// RenderRcloneWebDAVUnit renders the systemd unit file for rclone serve webdav on loopback.
+func RenderRcloneWebDAVUnit(rcloneConfigPath string, port int) string {
+	if port <= 0 || port > 65535 {
+		port = 18080
+	}
+	return fmt.Sprintf(`[Unit]
 Description=Rclone Serve WebDAV for Teldrive (Managed by VPS Hub)
 After=network-online.target teldrive.service
 
@@ -424,13 +438,7 @@ RestartSec=3s
 
 [Install]
 WantedBy=multi-user.target
-`, paths.RcloneConfigPath, port)
-
-	if err := sd.WriteUnitFile(ctx, filepath.Join(paths.SystemdDir, "rclone-webdav.service"), unit); err != nil {
-		return err
-	}
-	_ = sd.Enable(ctx, "rclone-webdav")
-	return sd.Restart(ctx, "rclone-webdav")
+`, rcloneConfigPath, port)
 }
 
 func mergeExistingTeldriveSecrets(store *db.Store, req TeldriveStage1Request) (TeldriveStage1Request, error) {

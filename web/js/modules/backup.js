@@ -635,10 +635,18 @@
       patBadge.textContent = cfg.has_pat ? "已加密存储" : "未设置";
       patBadge.className = "pill " + (cfg.has_pat ? "pill-green" : "pill-amber");
     }
+    var patInput = document.getElementById("bk-pat");
+    if (patInput) {
+      patInput.setAttribute("data-ui-has-saved", cfg.has_pat ? "1" : "0");
+    }
     var passBadge = document.getElementById("bk-pass-badge");
     if (passBadge) {
       passBadge.textContent = cfg.has_passphrase ? "已设置" : "未设置";
       passBadge.className = "pill " + (cfg.has_passphrase ? "pill-green" : "pill-amber");
+    }
+    var passInput = document.getElementById("bk-pass");
+    if (passInput) {
+      passInput.setAttribute("data-ui-has-saved", cfg.has_passphrase ? "1" : "0");
     }
 
     var scopeBox = document.getElementById("bk-scope-box");
@@ -1004,6 +1012,11 @@
         '    <input id="bk-restore-pg-chk" type="checkbox" />' +
         '    <span>【高危确认】同步执行 pg_restore --clean --if-exists 覆写远程数据库</span>' +
         '  </label>' +
+        '  <div id="bk-target-pg-dsn-wrap" class="hidden" style="margin-top:10px;">' +
+        '    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">目标 PostgreSQL DSN（留空则还原回原库）</label>' +
+        '    <input id="bk-target-pg-dsn" class="mono" type="text" placeholder="postgres://user:pass@host:5432/teldrive?sslmode=require" style="width:100%;" />' +
+        '    <div style="font-size:11.5px;color:var(--text-secondary);margin-top:4px;">若填写新库 DSN，导入成功后将自动加密更新面板配置、重写 /etc/teldrive/config.toml 并重启 Teldrive。</div>' +
+        '  </div>' +
         '</div>'
       : "";
 
@@ -1036,6 +1049,14 @@
       '<button id="bk-exec-ok" class="btn btn-danger" type="button">先本地应急备份并执行还原</button>';
     ui.openModal("bk-modal-host", "第二步：选择分类并执行安全还原", body, footer, 740);
 
+    var restorePGChkEl = document.getElementById("bk-restore-pg-chk");
+    var targetPGWrapEl = document.getElementById("bk-target-pg-dsn-wrap");
+    if (restorePGChkEl && targetPGWrapEl) {
+      restorePGChkEl.addEventListener("change", function () {
+        targetPGWrapEl.classList.toggle("hidden", !restorePGChkEl.checked);
+      });
+    }
+
     document.getElementById("bk-exec-cancel").addEventListener("click", function () { ui.closeModal("bk-modal-host"); });
     document.getElementById("bk-exec-ok").addEventListener("click", async function () {
       var btn = this;
@@ -1051,6 +1072,8 @@
       }
       var pgChk = document.getElementById("bk-restore-pg-chk");
       var restorePG = !!(pgChk && pgChk.checked);
+      var targetPGInp = document.getElementById("bk-target-pg-dsn");
+      var targetPGDSN = (restorePG && targetPGInp) ? targetPGInp.value.trim() : "";
       var appChk = document.getElementById("bk-install-missing-apps");
       var installMissing = !!(appChk && appChk.checked);
 
@@ -1063,6 +1086,7 @@
             asset_id: ctx.assetId,
             passphrase: ctx.passphrase,
             restore_pg: restorePG,
+            target_pg_dsn: targetPGDSN,
             modules: rstMods,
             install_missing_apps: installMissing
           });
@@ -1071,6 +1095,9 @@
           fd.append("file", pendingUploadFile);
           fd.append("passphrase", ctx.passphrase);
           fd.append("restore_pg", restorePG ? "true" : "false");
+          if (targetPGDSN) {
+            fd.append("target_pg_dsn", targetPGDSN);
+          }
           fd.append("modules", JSON.stringify(rstMods));
           fd.append("install_missing_apps", installMissing ? "true" : "false");
           res = await postMultipart("/api/backup/restore-upload", fd);

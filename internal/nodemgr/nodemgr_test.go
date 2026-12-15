@@ -748,3 +748,79 @@ func TestBuildHysteriaShareLinksSkipsEmptyPassword(t *testing.T) {
 		t.Fatalf("expected empty links when password is empty, got %+v", links)
 	}
 }
+
+func TestEnsureDaeConfigUpToDateHotPatchesLegacyConfig(t *testing.T) {
+	origStatusFn := daeStatusFn
+	defer func() { daeStatusFn = origStatusFn }()
+
+	store, paths := newTestStore(t)
+	if _, err := AddOrUpdateDaeNode(store, DaeNode{
+		Kind:    "node",
+		Name:    "test-node",
+		URI:     "vless://00000000-0000-0000-0000-000000000000@example.com:443",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(paths.DaeConfigPath), 0750); err != nil {
+		t.Fatal(err)
+	}
+	legacyConfig := "routing {\n\tpname(NetworkManager, systemd-resolved, sshd) -> must_direct\n\tfallback: direct\n}\n"
+	if err := os.WriteFile(paths.DaeConfigPath, []byte(legacyConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: dae.service is inactive -> should NOT hot-patch.
+	daeStatusFn = func(_ context.Context, _ sys.Runner) sys.ServiceStatus {
+		return sys.ServiceStatus{Name: "dae", Installed: true, ActiveState: "inactive"}
+	}
+	rInactive := &fakeRunner{}
+	patched, err := EnsureDaeConfigUpToDate(context.Background(), paths, store, rInactive)
+	if err != nil || patched {
+		t.Fatalf("expected patched=false, err=nil when dae inactive; got patched=%v err=%v", patched, err)
+	}
+	if len(rInactive.cmds) != 0 {
+		t.Fatalf("expected no commands when dae inactive, got %+v", rInactive.cmds)
+	}
+
+	// Case 2: dae.service is active & config.dae lacks vps-hub -> atomic render + validate + reload.
+	daeStatusFn = func(_ context.Context, _ sys.Runner) sys.ServiceStatus {
+		return sys.ServiceStatus{Name: "dae", Installed: true, ActiveState: "active"}
+	}
+	rActive := &fakeRunner{}
+	patched, err = EnsureDaeConfigUpToDate(context.Background(), paths, store, rActive)
+	if err != nil || !patched {
+		t.Fatalf("expected patched=true, err=nil for legacy active config; got patched=%v err=%v", patched, err)
+	}
+	updatedBytes, err := os.ReadFile(paths.DaeConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updatedBytes), "pname(NetworkManager, systemd-resolved, sshd, vps-hub, vpshub) -> must_direct") {
+		t.Fatalf("expected hot-patched config.dae to contain vps-hub direct rule:\n%s", string(updatedBytes))
+	}
+	sawValidate := false
+	sawReload := false
+	for _, c := range rActive.cmds {
+		if c.bin == "/usr/local/bin/dae" && len(c.args) >= 2 && c.args[0] == "validate" {
+			sawValidate = true
+		}
+		if c.bin == "systemctl" && len(c.args) == 2 && c.args[0] == "reload" && c.args[1] == "dae" {
+			sawReload = true
+		}
+	}
+	if !sawValidate || !sawReload {
+		t.Fatalf("expected dae validate & systemctl reload dae, cmds=%+v", rActive.cmds)
+	}
+
+	// Case 3: config.dae already contains vps-hub direct rule -> idempotent no-op.
+	rIdempotent := &fakeRunner{}
+	patched, err = EnsureDaeConfigUpToDate(context.Background(), paths, store, rIdempotent)
+	if err != nil || patched {
+		t.Fatalf("expected patched=false on second run, got patched=%v err=%v", patched, err)
+	}
+	if len(rIdempotent.cmds) != 0 {
+		t.Fatalf("expected no commands when vps-hub direct rule already present, got %+v", rIdempotent.cmds)
+	}
+}

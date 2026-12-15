@@ -918,3 +918,226 @@ func TestModularBackupSiteSourceOpenListDBMissingPGDumpAndPartialRestore(t *test
 		t.Fatalf("expected re-encrypted aria2_rpc_secret_enc=aria2-rpc-secret-source, got %q err=%v", gotAriaSecret, err)
 	}
 }
+
+type recordedBackupCmd struct {
+	bin string
+	args []string
+	env []string
+}
+
+type recordingBackupRunner struct {
+	mu   sync.Mutex
+	cmds []recordedBackupCmd
+}
+
+func (r *recordingBackupRunner) Run(_ context.Context, bin string, args ...string) (sys.CommandResult, error) {
+	r.mu.Lock()
+	r.cmds = append(r.cmds, recordedBackupCmd{bin: bin, args: append([]string(nil), args...)})
+	r.mu.Unlock()
+	return sys.CommandResult{}, nil
+}
+
+func (r *recordingBackupRunner) RunWithEnv(_ context.Context, extraEnv []string, bin string, args ...string) (sys.CommandResult, error) {
+	r.mu.Lock()
+	r.cmds = append(r.cmds, recordedBackupCmd{
+		bin:  bin,
+		args: append([]string(nil), args...),
+		env:  append([]string(nil), extraEnv...),
+	})
+	r.mu.Unlock()
+	if bin == "pg_dump" {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "-f" {
+				_ = os.WriteFile(args[i+1], []byte("PGDMP-FAKE-DUMP"), 0600)
+				break
+			}
+		}
+	}
+	return sys.CommandResult{}, nil
+}
+
+func TestExecuteRestoreTargetPGDSNSwitchRcloneWebDAVAndPanelFirewall(t *testing.T) {
+	origFindPG := findPGToolFn
+	origProbePG := probePGVersionFn
+	origRcloneBin := rcloneBinaryPath
+	origApplyFW := applyFirewallChainsFn
+	defer func() {
+		findPGToolFn = origFindPG
+		probePGVersionFn = origProbePG
+		rcloneBinaryPath = origRcloneBin
+		applyFirewallChainsFn = origApplyFW
+	}()
+
+	findPGToolFn = func(toolName, _ string) string {
+		return toolName
+	}
+	probePGVersionFn = func(_ context.Context, _ string) (string, string, error) {
+		return "16.4", "16.4 (Debian)", nil
+	}
+	fakeRclone := filepath.Join(t.TempDir(), "rclone")
+	if err := os.WriteFile(fakeRclone, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rcloneBinaryPath = fakeRclone
+
+	fwSyncCalls := 0
+	applyFirewallChainsFn = func(_ context.Context, _ *db.Store, _ sys.Runner) error {
+		fwSyncCalls++
+		return nil
+	}
+
+	store, paths := setupTestEnv(t)
+	oldDSN := "postgres://olduser:oldpass@oldpg.example.com:5432/teldrive?sslmode=disable"
+	oldDSNEnc, err := store.Encrypt(oldDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signEnc, _ := store.Encrypt("sign-secret-1")
+	dataEnc, _ := store.Encrypt("data-secret-1")
+	keysEnc, _ := store.Encrypt(`{"1":"enc-secret-1"}`)
+	hashEnc, _ := store.Encrypt("tg-hash-1")
+	tokEnc, _ := store.Encrypt("td-api-token-1")
+	if _, err := store.DB().Exec(`
+		INSERT INTO teldrive_configs (
+			id, pg_dsn_enc, pg_version, signing_key_enc, data_key_enc,
+			allowed_users, active_key_version, encryption_keys_enc,
+			tg_app_id, tg_app_hash_enc, upload_threads, api_token_enc, rclone_port, stage
+		) VALUES (1, ?, '15.2', ?, ?, '["alice"]', '1', ?, 12345, ?, 8, ?, 18088, 2)
+	`, oldDSNEnc, signEnc, dataEnc, keysEnc, hashEnc, tokEnc); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.MkdirAll(filepath.Dir(paths.TeldriveConfigPath), 0750)
+	origToml := "[http]\naddress = \"127.0.0.1:8080\"\n\n[database]\nurl = \"" + oldDSN + "\"\n\n[security]\nsigning-key = \"sign-secret-1\"\n"
+	if err := os.WriteFile(paths.TeldriveConfigPath, []byte(origToml), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.RcloneConfigPath, []byte("[teldrive]\ntype = teldrive\napi_key = td-api-token-1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	packRunner := &recordingBackupRunner{}
+	pass := "TargetPGSwitchPass#2026"
+	packRes, err := BuildEncryptedBackupWithOptions(context.Background(), paths, store, packRunner, BackupOptions{
+		Tag:        "backup-pg-switch",
+		AppVersion: "v2.0.2",
+		Passphrase: pass,
+		Modules:    []string{ModuleDrive, ModulePanel},
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildEncryptedBackupWithOptions failed: %v", err)
+	}
+	if !packRes.Manifest.HasPGDump {
+		t.Fatalf("expected manifest HasPGDump=true")
+	}
+
+	// Case 1: Partial restore (drive only) with target_pg_dsn -> switches DSN, rewrites config.toml, creates rclone-webdav.service, does NOT sync firewall.
+	targetStore, targetPaths := setupTestEnv(t)
+	targetPaths.SystemdDir = filepath.Join(filepath.Dir(targetPaths.BaseDir), "systemd/system")
+	newDSN := "postgres://newuser:newpass@newpg.example.com:5433/teldrive_new?sslmode=require"
+	restoreRunner1 := &recordingBackupRunner{}
+
+	if _, err := ExecuteRestore(context.Background(), targetPaths, restoreRunner1, packRes.EncryptedBytes, pass, RestoreOptions{
+		RestorePG:   true,
+		TargetPGDSN: newDSN,
+		Modules:     []string{ModuleDrive},
+	}, nil); err != nil {
+		t.Fatalf("ExecuteRestore with target_pg_dsn failed: %v", err)
+	}
+
+	if fwSyncCalls != 0 {
+		t.Fatalf("expected 0 firewall sync calls when panel module not selected, got %d", fwSyncCalls)
+	}
+
+	// Verify pg_restore ran against newpg.example.com with newpass
+	sawPGRestoreNew := false
+	sawEnableRclone := false
+	sawRestartRclone := false
+	for _, c := range restoreRunner1.cmds {
+		if c.bin == "pg_restore" {
+			joined := strings.Join(c.args, " ")
+			if strings.Contains(joined, "-h newpg.example.com") && strings.Contains(joined, "-p 5433") && strings.Contains(joined, "-d teldrive_new") {
+				for _, e := range c.env {
+					if e == "PGPASSWORD=newpass" {
+						sawPGRestoreNew = true
+					}
+				}
+			}
+		}
+		if c.bin == "systemctl" && len(c.args) == 2 && c.args[0] == "enable" && c.args[1] == "rclone-webdav" {
+			sawEnableRclone = true
+		}
+		if c.bin == "systemctl" && len(c.args) == 2 && c.args[0] == "restart" && c.args[1] == "rclone-webdav" {
+			sawRestartRclone = true
+		}
+	}
+	if !sawPGRestoreNew {
+		t.Fatalf("expected pg_restore against newpg.example.com with PGPASSWORD=newpass, cmds=%+v", restoreRunner1.cmds)
+	}
+	if !sawEnableRclone || !sawRestartRclone {
+		t.Fatalf("expected rclone-webdav enable & restart, cmds=%+v", restoreRunner1.cmds)
+	}
+
+	// Verify activeStore teldrive_configs updated with encrypted newDSN & pg_version=16.4
+	var gotEncDSN, gotPGVer string
+	if err := targetStore.DB().QueryRow(`SELECT pg_dsn_enc, pg_version FROM teldrive_configs WHERE id = 1`).Scan(&gotEncDSN, &gotPGVer); err != nil {
+		t.Fatal(err)
+	}
+	decNew, err := targetStore.Decrypt(gotEncDSN)
+	if err != nil || decNew != newDSN {
+		t.Fatalf("expected decrypted pg_dsn_enc=%q, got %q (err=%v)", newDSN, decNew, err)
+	}
+	if gotPGVer != "16.4" {
+		t.Fatalf("expected updated pg_version=16.4, got %q", gotPGVer)
+	}
+
+	// Verify /etc/teldrive/config.toml rewritten cleanly while preserving other sections
+	tomlBytes, err := os.ReadFile(targetPaths.TeldriveConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tomlStr := string(tomlBytes)
+	if !strings.Contains(tomlStr, `url = "`+newDSN+`"`) || strings.Contains(tomlStr, oldDSN) {
+		t.Fatalf("expected config.toml [database] url rewritten to newDSN:\n%s", tomlStr)
+	}
+	if !strings.Contains(tomlStr, `address = "127.0.0.1:8080"`) || !strings.Contains(tomlStr, `signing-key = "sign-secret-1"`) {
+		t.Fatalf("expected config.toml non-database sections preserved:\n%s", tomlStr)
+	}
+
+	// Verify rclone-webdav.service generated with rclone_port 18088
+	unitBytes, err := os.ReadFile(filepath.Join(targetPaths.SystemdDir, "rclone-webdav.service"))
+	if err != nil {
+		t.Fatalf("expected rclone-webdav.service generated: %v", err)
+	}
+	if !strings.Contains(string(unitBytes), "--addr 127.0.0.1:18088") || !strings.Contains(string(unitBytes), "--config "+targetPaths.RcloneConfigPath) {
+		t.Fatalf("unexpected rclone-webdav.service content:\n%s", string(unitBytes))
+	}
+
+	// Case 2: Full restore (panel + drive) with empty TargetPGDSN -> restores to oldDSN and syncs firewall.
+	_, targetPaths2 := setupTestEnv(t)
+	targetPaths2.SystemdDir = filepath.Join(filepath.Dir(targetPaths2.BaseDir), "systemd/system")
+	restoreRunner2 := &recordingBackupRunner{}
+	if _, err := ExecuteRestore(context.Background(), targetPaths2, restoreRunner2, packRes.EncryptedBytes, pass, RestoreOptions{
+		RestorePG:   true,
+		TargetPGDSN: "",
+		Modules:     []string{ModulePanel, ModuleDrive},
+	}, nil); err != nil {
+		t.Fatalf("ExecuteRestore with panel + drive failed: %v", err)
+	}
+	if fwSyncCalls != 1 {
+		t.Fatalf("expected 1 firewall sync call when panel module restored, got %d", fwSyncCalls)
+	}
+	sawPGRestoreOld := false
+	for _, c := range restoreRunner2.cmds {
+		if c.bin == "pg_restore" && strings.Contains(strings.Join(c.args, " "), "-h oldpg.example.com") {
+			sawPGRestoreOld = true
+		}
+	}
+	if !sawPGRestoreOld {
+		t.Fatalf("expected pg_restore against original oldpg.example.com when TargetPGDSN is empty, cmds=%+v", restoreRunner2.cmds)
+	}
+	toml2Bytes, _ := os.ReadFile(targetPaths2.TeldriveConfigPath)
+	if !strings.Contains(string(toml2Bytes), oldDSN) {
+		t.Fatalf("expected config.toml to keep oldDSN when TargetPGDSN is empty:\n%s", string(toml2Bytes))
+	}
+}

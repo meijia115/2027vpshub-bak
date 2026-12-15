@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,8 +22,16 @@ import (
 	"github.com/meijia115/2027vpshub/internal/config"
 	"github.com/meijia115/2027vpshub/internal/crypto"
 	"github.com/meijia115/2027vpshub/internal/db"
+	"github.com/meijia115/2027vpshub/internal/firewall"
 	"github.com/meijia115/2027vpshub/internal/sys"
 	"github.com/meijia115/2027vpshub/internal/webmgr"
+)
+
+var (
+	rcloneBinaryPath      = "/usr/local/bin/rclone"
+	findPGToolFn          = findPGTool
+	probePGVersionFn      = appstore.TestPostgresDSN
+	applyFirewallChainsFn = firewall.ApplyChains
 )
 
 // AppDiffItem compares an installed app recorded in the backup against the current host.
@@ -53,9 +63,10 @@ type InspectResult struct {
 
 // RestoreOptions controls selective module restoration and destructive sub-steps.
 type RestoreOptions struct {
-	RestorePG          bool     `json:"restore_pg"`           // default false: only restore DSN connection config
-	Modules            []string `json:"modules,omitempty"`    // empty: restore all modules available in archive
-	InstallMissingApps bool     `json:"install_missing_apps"` // optional: install missing apps via AppStore
+	RestorePG          bool     `json:"restore_pg"`            // default false: only restore DSN connection config
+	TargetPGDSN        string   `json:"target_pg_dsn,omitempty"` // optional: restore pg dump into a new target DSN and switch config
+	Modules            []string `json:"modules,omitempty"`     // empty: restore all modules available in archive
+	InstallMissingApps bool     `json:"install_missing_apps"`  // optional: install missing apps via AppStore
 }
 
 var appBinaryProbes = map[string][]string{
@@ -428,10 +439,13 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 		_ = writeTarget("configs/teldrive/config.toml", paths.TeldriveConfigPath, 0600)
 		_ = writeTarget("configs/teldrive/rclone.conf", paths.RcloneConfigPath, 0600)
 
+		var teldriveConfigUpdated bool
 		if opts.RestorePG {
 			if dumpBytes, hasDump := files["db/teldrive.pg.dump"]; hasDump {
-				if err := restoreExternalPostgres(ctx, activeStore, runner, dumpBytes, m.PGVersion, logFn); err != nil {
-					return nil, err
+				var pgErr error
+				teldriveConfigUpdated, pgErr = restoreExternalPostgres(ctx, paths, activeStore, runner, dumpBytes, m.PGVersion, opts.TargetPGDSN, logFn)
+				if pgErr != nil {
+					return nil, pgErr
 				}
 			}
 		}
@@ -497,16 +511,28 @@ func ExecuteRestore(ctx context.Context, paths config.Paths, runner sys.Runner, 
 		}
 	}
 	if modSet[ModuleDrive] {
+		rcloneUnitCreated := ensureRcloneWebdavService(ctx, paths, activeStore, sd, logFn)
 		driveRestored := map[string]bool{
-			"teldrive":      files["configs/teldrive/config.toml"] != nil,
-			"rclone-webdav": files["configs/teldrive/rclone.conf"] != nil,
+			"teldrive":      files["configs/teldrive/config.toml"] != nil || teldriveConfigUpdated,
+			"rclone-webdav": files["configs/teldrive/rclone.conf"] != nil || rcloneUnitCreated,
 			"aria2":         files["configs/aria2/aria2.conf"] != nil,
 			"openlist":      files["configs/openlist/config.json"] != nil || files["configs/openlist/data.db"] != nil,
 		}
 		for _, svc := range []string{"teldrive", "rclone-webdav", "aria2", "openlist"} {
+			if svc == "rclone-webdav" && rcloneUnitCreated {
+				continue
+			}
 			if st := sd.Status(ctx, svc); st.Installed && (st.ActiveState == "active" || driveRestored[svc]) {
 				_ = sd.Restart(ctx, svc)
 			}
+		}
+	}
+
+	if panelSelected {
+		if fwErr := applyFirewallChainsFn(ctx, activeStore, runner); fwErr != nil {
+			logFn("提示: 同步还原后防火墙规则失败: " + fwErr.Error())
+		} else if sys.CommandExists("iptables") || sys.CommandExists("ip6tables") {
+			logFn("已将还原后的防火墙放行端口规则同步应用至 iptables/ip6tables")
 		}
 	}
 
@@ -1191,43 +1217,164 @@ func boolInt(b bool) int {
 	return 0
 }
 
-func restoreExternalPostgres(ctx context.Context, store *db.Store, runner sys.Runner, dumpBytes []byte, pgVer string, logFn func(string)) error {
-	if store == nil {
-		return errors.New("数据库实例不可用")
+func ensureRcloneWebdavService(ctx context.Context, paths config.Paths, store *db.Store, sd *sys.SystemdManager, logFn func(string)) bool {
+	if sd == nil || paths.RcloneConfigPath == "" {
+		return false
 	}
-	var pgEnc string
-	_ = store.DB().QueryRow(`SELECT pg_dsn_enc FROM teldrive_configs WHERE id = 1`).Scan(&pgEnc)
-	if pgEnc == "" {
-		return errors.New("已勾选恢复 PostgreSQL，但还原后的数据库中未找到 pg_dsn")
+	if !fileExists(rcloneBinaryPath) || !fileExists(paths.RcloneConfigPath) {
+		return false
 	}
-	pgDSN, err := store.Decrypt(pgEnc)
+	sdDir := strings.TrimSpace(paths.SystemdDir)
+	if sdDir == "" {
+		sdDir = "/etc/systemd/system"
+	}
+	unitPath := filepath.Join(sdDir, "rclone-webdav.service")
+	if fileExists(unitPath) {
+		return false
+	}
+
+	port := 18080
+	if store != nil && store.DB() != nil {
+		var dbPort int
+		if err := store.DB().QueryRow(`SELECT rclone_port FROM teldrive_configs WHERE id = 1`).Scan(&dbPort); err == nil && dbPort > 0 && dbPort <= 65535 {
+			port = dbPort
+		}
+	}
+
+	unit := appstore.RenderRcloneWebDAVUnit(paths.RcloneConfigPath, port)
+	if err := sd.WriteUnitFile(ctx, unitPath, unit); err != nil {
+		logFn("提示: 自动生成 rclone-webdav.service 失败: " + err.Error())
+		return false
+	}
+	_ = sd.Enable(ctx, "rclone-webdav")
+	if err := sd.Restart(ctx, "rclone-webdav"); err != nil {
+		logFn("提示: 启动 rclone-webdav.service 失败: " + err.Error())
+		return true
+	}
+	logFn(fmt.Sprintf("已自动创建并启动 rclone-webdav.service (127.0.0.1:%d)", port))
+	return true
+}
+
+func rewriteTeldriveConfigDatabaseURL(tomlPath, newDSN string) error {
+	raw, err := os.ReadFile(tomlPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 
-	pgRestoreBin := findPGTool("pg_restore", pgVer)
+	quotedURL := "url = " + strconv.Quote(newDSN)
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines)+2)
+	inDatabase := false
+	replaced := false
+	sawDatabaseSection := false
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if inDatabase && !replaced {
+				out = append(out, quotedURL)
+				replaced = true
+			}
+			inDatabase = trimmed == "[database]"
+			if inDatabase {
+				sawDatabaseSection = true
+			}
+			out = append(out, line)
+			continue
+		}
+		if inDatabase && !strings.HasPrefix(trimmed, "#") {
+			if eqIdx := strings.IndexByte(trimmed, '='); eqIdx > 0 {
+				key := strings.TrimSpace(trimmed[:eqIdx])
+				if key == "url" {
+					if !replaced {
+						out = append(out, quotedURL)
+						replaced = true
+					}
+					continue
+				}
+			}
+		}
+		out = append(out, line)
+	}
+
+	if inDatabase && !replaced {
+		out = append(out, quotedURL)
+		replaced = true
+	}
+	if !sawDatabaseSection && !replaced {
+		if len(out) > 0 && out[len(out)-1] != "" {
+			out = append(out, "")
+		}
+		out = append(out, "[database]", quotedURL)
+	}
+
+	updated := strings.Join(out, "\n")
+	tmp := tomlPath + ".restore-tmp"
+	if err := os.WriteFile(tmp, []byte(updated), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, tomlPath)
+}
+
+func extractDSNPassword(dsn string) string {
+	u, err := url.Parse(strings.TrimSpace(dsn))
+	if err != nil || u.User == nil {
+		return ""
+	}
+	pw, _ := u.User.Password()
+	return pw
+}
+
+func restoreExternalPostgres(ctx context.Context, paths config.Paths, store *db.Store, runner sys.Runner, dumpBytes []byte, pgVer, targetPGDSN string, logFn func(string)) (bool, error) {
+	if store == nil {
+		return false, errors.New("数据库实例不可用")
+	}
+	targetDSN := strings.TrimSpace(targetPGDSN)
+	pgDSN := targetDSN
+	if pgDSN == "" {
+		var pgEnc string
+		_ = store.DB().QueryRow(`SELECT pg_dsn_enc FROM teldrive_configs WHERE id = 1`).Scan(&pgEnc)
+		if pgEnc == "" {
+			return false, errors.New("已勾选恢复 PostgreSQL，但还原后的数据库中未找到 pg_dsn")
+		}
+		var err error
+		pgDSN, err = store.Decrypt(pgEnc)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	pgRestoreBin := findPGToolFn("pg_restore", pgVer)
 	if pgRestoreBin == "" {
-		return errors.New("未找到 pg_restore，请先安装对应版本 postgresql-client")
+		return false, errors.New("未找到 pg_restore，请先安装对应版本 postgresql-client")
+	}
+
+	args, env, err := parsePGConnArgs(pgDSN)
+	if err != nil {
+		return false, err
 	}
 
 	tmpDump, err := os.CreateTemp("", "vpshub-pgrestore-*.dump")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmpPath := tmpDump.Name()
 	defer os.Remove(tmpPath)
 	if _, err := tmpDump.Write(dumpBytes); err != nil {
 		_ = tmpDump.Close()
-		return err
+		return false, err
 	}
 	_ = tmpDump.Close()
 
-	args, env, err := parsePGConnArgs(pgDSN)
-	if err != nil {
-		return err
-	}
 	args = append(args, "--clean", "--if-exists", "--no-owner", "--no-acl", tmpPath)
-	logFn(fmt.Sprintf("正在使用 %s 覆写还原外部 PostgreSQL...", pgRestoreBin))
+	if targetDSN != "" {
+		logFn(fmt.Sprintf("正在使用 %s 覆写还原至目标新库 PostgreSQL...", pgRestoreBin))
+	} else {
+		logFn(fmt.Sprintf("正在使用 %s 覆写还原外部 PostgreSQL...", pgRestoreBin))
+	}
 
 	if er, ok := runner.(sys.EnvRunner); ok {
 		_, err = er.RunWithEnv(ctx, env, pgRestoreBin, args...)
@@ -1235,9 +1382,47 @@ func restoreExternalPostgres(ctx context.Context, store *db.Store, runner sys.Ru
 		_, err = runner.Run(ctx, pgRestoreBin, args...)
 	}
 	if err != nil {
-		return fmt.Errorf("pg_restore 失败: %w", err)
+		pw := extractDSNPassword(pgDSN)
+		return false, fmt.Errorf("pg_restore 失败: %s", SanitizeSecrets(err.Error(), pw))
 	}
-	return nil
+
+	if targetDSN == "" {
+		return false, nil
+	}
+
+	newPGVer := strings.TrimSpace(pgVer)
+	probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+	if detectedVer, _, pErr := probePGVersionFn(probeCtx, targetDSN); pErr == nil && strings.TrimSpace(detectedVer) != "" {
+		newPGVer = strings.TrimSpace(detectedVer)
+	}
+	probeCancel()
+
+	newEnc, err := store.Encrypt(targetDSN)
+	if err != nil {
+		return false, fmt.Errorf("加密目标 PostgreSQL DSN 失败: %w", err)
+	}
+	if _, err := store.DB().Exec(`
+		INSERT INTO teldrive_configs (id, pg_dsn_enc, pg_version, updated_at)
+		VALUES (1, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(id) DO UPDATE SET
+			pg_dsn_enc = excluded.pg_dsn_enc,
+			pg_version = CASE WHEN excluded.pg_version != '' THEN excluded.pg_version ELSE teldrive_configs.pg_version END,
+			updated_at = CURRENT_TIMESTAMP
+	`, newEnc, newPGVer); err != nil {
+		return false, fmt.Errorf("更新 teldrive_configs 目标 PostgreSQL DSN 失败: %w", err)
+	}
+
+	teldriveUpdated := false
+	if paths.TeldriveConfigPath != "" && fileExists(paths.TeldriveConfigPath) {
+		if err := rewriteTeldriveConfigDatabaseURL(paths.TeldriveConfigPath, targetDSN); err != nil {
+			return false, fmt.Errorf("重写 %s 中的 [database] url 失败: %w", paths.TeldriveConfigPath, err)
+		}
+		teldriveUpdated = true
+		logFn("已将目标新库 DSN 更新至面板数据库与 " + paths.TeldriveConfigPath)
+	} else {
+		logFn("已将目标新库 DSN 加密更新至面板数据库")
+	}
+	return teldriveUpdated, nil
 }
 
 func unpackTarGzToMemory(tarGzBytes []byte) (map[string][]byte, error) {
